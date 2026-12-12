@@ -9,17 +9,26 @@ request that all four members have seen.
 - Cluster: 5 nodes, node1..node5, gRPC ports 50051..50055
 - Install packages with: python -m pip (never plain pip)
 
+## Team
+| Role              | Member   | Folder             |
+|-------------------|----------|--------------------|
+| 1 Time/ordering   | Siluni   | role1_time/        |
+| 2 Consensus       | Dilshan  | role2_consensus/   |
+| 3 Fault tolerance | Pasindu  | role3_fault/       |
+| 4 Replication     | Chathuka | role4_replication/ | 
+
 ## Boundaries between roles
 common/interfaces.py defines Clock, Consensus, FailureDetector, StateMachine.
 Each role implements its own interface and nothing else.
 
-| Role | Folder | Implements |
-|---|---|---|
-| 1 Time/ordering | role1_time/ | Clock + logger |
-| 2 Consensus | role2_consensus/ | Consensus |
-| 3 Fault tolerance | role3_fault/ | FailureDetector + fault scripts |
-| 4 Replication | role4_replication/ | StateMachine |
-| Wiring | node/ | main.py assembling all four (owner: group leader) |
+|   Role                | Folder             | Implements                      |
+|-----------------------|--------------------|---------------------------------|
+| 1 Time/ordering       | role1_time/        | Clock + logger                  |
+| 2 Consensus           | role2_consensus/   | Consensus                       |
+| 3 Fault tolerance     | role3_fault/       | FailureDetector + fault scripts |
+| 4 Replication         | role4_replication/ | StateMachine                    |
+| Client and smoke test | scripts/           | Chathuka                        |
+| Wiring and Docker     | node/, Dockerfile, docker-compose.yml - Dilshan      |
 
 ## Rules
 1. Never call time.time() directly; use clock.now_ms().
