@@ -9,7 +9,14 @@ class Clock(ABC):
 
     @abstractmethod
     def now_ms(self) -> int:
-        """Wall-clock time in ms, including any injected offset."""
+        """Wall-clock time in ms, including any injected offset.
+        Use for timestamps only, never for measuring durations."""
+
+    @abstractmethod
+    def monotonic_ms(self) -> int:
+        """Monotonic time in ms (time.monotonic()). Never skewed, never jumps.
+        Use for durations and timeouts: heartbeats, election timeouts,
+        failure detection."""
 
     @abstractmethod
     def set_offset_ms(self, offset_ms: int) -> None:
@@ -94,3 +101,27 @@ class StateMachine(ABC):
     @abstractmethod
     def digest(self) -> str:
         """Hash of the full state, used to check all replicas are identical."""
+
+
+class Storage(ABC):
+    """Role 3. Durable Raft state, so a restarted node keeps its term, vote
+    and log. Called by Consensus (Role 2). Every method returns only after
+    the data is safely written."""
+
+    @abstractmethod
+    def load(self) -> tuple:
+        """Read saved state at start-up.
+        Returns (current_term: int, voted_for: Optional[str], entries: list of
+        kv LogEntry). A fresh node returns (0, None, [])."""
+
+    @abstractmethod
+    def save_term_and_vote(self, term: int, voted_for: Optional[str]) -> None:
+        """Save currentTerm and votedFor (None = no vote in this term)."""
+
+    @abstractmethod
+    def append_entries(self, entries: list) -> None:
+        """Append kv LogEntry objects to the end of the saved log."""
+
+    @abstractmethod
+    def truncate_from(self, index: int) -> None:
+        """Delete the saved entry at this log index and every entry after it."""

@@ -81,6 +81,8 @@ message NodeStatus {
   int64 last_log_index = 6;
   int64 lamport = 7;
   int64 clock_offset_ms = 8;
+  repeated string alive_peers = 9;  // from the FailureDetector
+  string digest = 10;               // StateMachine.digest(), proves catch-up
 }
 
 message Empty {}
