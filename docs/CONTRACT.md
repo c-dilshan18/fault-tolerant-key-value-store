@@ -70,6 +70,22 @@ and Storage. Each role implements its own interfaces and nothing else.
 - The key-value state is not saved. On restart it is rebuilt by re-applying the
   committed log (this is why apply() must be deterministic). No snapshots.
 
+Storage rules:
+- Log indexes start at 1. Index 0 means "no entry" and has term 0, so the
+  first AppendEntries uses prev_log_index = 0, prev_log_term = 0.
+  truncate_from(i) deletes entry i and every entry after it.
+- append_entries() only accepts entries that continue the saved log
+  (first new index = last saved index + 1); anything else raises ValueError.
+- Durable means flush + os.fsync() before the method returns. fsync makes each
+  write slower; STORAGE_FSYNC=false turns it off for latency measurements only.
+- Each log record is written as (length, CRC32 checksum, data). If a node is
+  killed mid-write, load() keeps every complete record, drops the incomplete
+  or corrupt last record, and cuts the file there. It never crashes on it.
+- save_term_and_vote() writes to a temporary file and then renames it over the
+  old one (os.replace), so the file always holds a matching term and vote.
+- Storage is thread-safe: every method takes an internal lock, because gRPC
+  runs handlers on several threads.
+
 ### Fault injection (Role 3 -> wiring)
 - Role 3 owns AdminService: SetFault (inject faults) and GetStatus (reads
   Consensus, Clock, FailureDetector and StateMachine through their interfaces).
@@ -86,6 +102,20 @@ and Storage. Each role implements its own interfaces and nothing else.
 - Crashes and restarts use docker kill / docker start. Partitions, delays and
   drops use SetFault.
 
+Fault-injection API (role3_fault/fault_injection.py):
+```python
+class FaultInjector:
+    def __init__(self, node_id: str, clock): ...
+    def channel(self, peer_id: str, address: str) -> grpc.Channel:
+        """Use for EVERY node-to-node channel (Raft and failure-detector pings)."""
+    def server_interceptors(self) -> list:
+        """Pass to grpc.server(..., interceptors=fault_injector.server_interceptors())."""
+    def set_fault(self, config) -> None:
+        """Apply a kv FaultConfig. Called by AdminService.SetFault."""
+```
+- A first version that only adds x-node-id (no faults yet) is delivered early,
+  so wiring and Raft can use the final signatures straight away.
+
 ## Environment variables
 | Variable                | Default                                   | Used by    | Meaning                                    |
 |-------------------------|-------------------------------------------|------------|--------------------------------------------|
@@ -93,6 +123,7 @@ and Storage. Each role implements its own interfaces and nothing else.
 | NODE_PORT               | 50051                                     | wiring     | Port this node listens on                  |
 | PEERS                   | node2=node2:50052,node3=node3:50053,...   | all        | Other nodes as id=host:port, comma-separated |
 | DATA_DIR                | /data                                     | Role 3     | Where Raft state is saved                  |
+| STORAGE_FSYNC           | true                                      | Role 3     | fsync every write (false only for tests)   |
 | RAFT_HEARTBEAT_MS       | 100                                       | Role 2     | Leader AppendEntries interval              |
 | ELECTION_TIMEOUT_MIN_MS | 1500                                      | Role 2     | Shortest random election timeout           |
 | ELECTION_TIMEOUT_MAX_MS | 3000                                      | Role 2     | Longest random election timeout            |
@@ -136,3 +167,5 @@ this file. Tell the AI not to modify them and to work only in your folder.
 - AdminService owned by Role 3; NodeStatus gains alive_peers and digest.
 - Environment variable names and defaults.
 - PYTHONPATH note, pytest.ini and scripts/gen_proto.sh.
+- After review: Storage rules (1-based indexes, fsync, crash-safe records,
+  atomic term/vote, thread safety) and the FaultInjector API.
