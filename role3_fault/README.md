@@ -1,0 +1,76 @@
+# Role 3 - Fault Tolerance
+
+Name: Pasindu Nethara
+
+Responsibilities:
+- Failure detection with heartbeats (HealthService.Ping) and timeouts.
+- Durable Raft state (Storage) so a restarted node rejoins and catches up.
+- Fault injection: gRPC interceptors and AdminService.SetFault.
+- Node status for the dashboard (AdminService.GetStatus).
+- Fault scripts: kill, restart, partition, heal, delay, drop, skew.
+- Measurements: detection, failover and catch-up times.
+
+## Classes other roles use
+
+Status: planned. Names and arguments are agreed here first so the wiring
+(node/) can be written in parallel. Rules for each class are in
+docs/CONTRACT.md.
+
+### FileStorage (storage.py) - implements Storage
+```python
+FileStorage(data_dir: str)
+```
+- `data_dir`: folder for the saved term, vote and log (env DATA_DIR, e.g. /data).
+- Called by Raft: `load()`, `save_term_and_vote(term, voted_for)`,
+  `append_entries(entries)`, `truncate_from(index)`.
+
+### FaultInjector (fault_injection.py)
+```python
+FaultInjector(node_id: str, clock)
+```
+- `node_id`: this node's name (env NODE_ID), sent as x-node-id on every call.
+- `clock`: Role 1 Clock; SetFault's clock_offset_ms goes to `clock.set_offset_ms()`.
+- `channel(peer_id, address) -> grpc.Channel`: use for EVERY node-to-node channel.
+- `server_interceptors() -> list`: pass to `grpc.server(..., interceptors=...)`.
+- `set_fault(config)`: apply a kv FaultConfig (called by AdminServicer).
+
+### HeartbeatFailureDetector (failure_detector.py) - implements FailureDetector
+```python
+HeartbeatFailureDetector(node_id: str, peers: dict, clock, fault_injector,
+                         interval_ms: int, timeout_ms: int, ping_timeout_ms: int)
+```
+- `peers`: other nodes, e.g. `{"node2": "node2:50052", ...}` (from env PEERS).
+- `clock`: Role 1 Clock; timeouts use `clock.monotonic_ms()`.
+- `fault_injector`: pings use `fault_injector.channel(...)`, so partitions block them.
+- `interval_ms`, `timeout_ms`, `ping_timeout_ms`: env HEARTBEAT_INTERVAL_MS,
+  FAILURE_TIMEOUT_MS, PING_TIMEOUT_MS.
+- Called by Raft and AdminServicer: `start()`, `stop()`, `is_alive(peer_id)`,
+  `alive_peers()`.
+
+### HealthServicer (health_service.py) - HealthService
+```python
+HealthServicer(node_id: str, clock)
+```
+- Answers Ping from other nodes' failure detectors.
+
+### AdminServicer (admin_service.py) - AdminService
+```python
+AdminServicer(node_id: str, consensus, clock, failure_detector, state_machine, fault_injector)
+```
+- `SetFault`: passes the config to `fault_injector.set_fault()`.
+- `GetStatus`: reads role, term, leader, commit and log index from `consensus`,
+  Lamport value and offset from `clock`, `alive_peers()` from
+  `failure_detector` and `digest()` from `state_machine`.
+
+## Creation order in node/
+
+Each object needs the ones above it:
+
+1. clock (Role 1)
+2. `FileStorage`
+3. `FaultInjector`
+4. `HeartbeatFailureDetector`
+5. state machine (Role 4)
+6. consensus (Role 2)
+7. `HealthServicer`, `AdminServicer`, then the gRPC server with
+   `fault_injector.server_interceptors()`

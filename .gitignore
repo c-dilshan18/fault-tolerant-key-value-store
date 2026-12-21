@@ -225,3 +225,7 @@ __marimo__/
 test-env/
 data/
 *.log
+# Personal role 3 work plan (not shared)
+role3_fault/ROLE3_WORK_PLAN.pdf
+
+SCS2314_Group_Assignment.pdf
