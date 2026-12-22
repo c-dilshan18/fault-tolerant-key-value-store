@@ -1,4 +1,4 @@
-# Project Contract v0.2
+# Project Contract v0.3
 
 Any change to this file, proto/kv.proto or common/interfaces.py needs a pull
 request that all four members have seen.
@@ -116,6 +116,48 @@ class FaultInjector:
 - A first version that only adds x-node-id (no faults yet) is delivered early,
   so wiring and Raft can use the final signatures straight away.
 
+## Constructors and start-up order (node/main.py)
+
+Every object receives what it needs as constructor arguments. Nothing creates
+its own dependencies, so tests can pass in fakes.
+
+| Role | Class (file) | Constructor | Implements |
+|---|---|---|---|
+| 1 | NodeClock (role1_time/clock.py) | NodeClock() | Clock |
+| 1 | NodeLogger (role1_time/logger.py) | NodeLogger(node_id, clock); log(message, term=0, role="-") | logging |
+| 3 | FileStorage (role3_fault/storage.py) | FileStorage(data_dir) | Storage |
+| 3 | FaultInjector (role3_fault/fault_injection.py) | FaultInjector(node_id, clock) | - |
+| 3 | HeartbeatFailureDetector (role3_fault/failure_detector.py) | see role3_fault/README.md | FailureDetector |
+| 4 | KVStateMachine (role4_replication/state_machine.py) | KVStateMachine() | StateMachine |
+| 2 | RaftNode (role2_consensus/raft.py) | RaftNode(node_id, peers, clock, logger, storage, state_machine, failure_detector, fault_injector, heartbeat_ms, election_min_ms, election_max_ms) | Consensus |
+| 2 | RaftServicer (role2_consensus/raft_service.py) | RaftServicer(raft_node) | RaftService |
+| wiring | ClientServicer (node/client_service.py) | ClientServicer(consensus, clock) | ClientService |
+| 3 | HealthServicer, AdminServicer | see role3_fault/README.md | HealthService, AdminService |
+
+`peers` is a dict such as {"node2": "node2:50052", ...} built from env PEERS.
+`heartbeat_ms`, `election_min_ms` and `election_max_ms` come from env
+RAFT_HEARTBEAT_MS, ELECTION_TIMEOUT_MIN_MS and ELECTION_TIMEOUT_MAX_MS.
+
+Start-up order in node/main.py (each step needs the ones above it):
+1. Read the environment variables
+2. NodeClock, then NodeLogger
+3. FileStorage(DATA_DIR)
+4. FaultInjector
+5. HeartbeatFailureDetector
+6. KVStateMachine
+7. RaftNode
+8. RaftServicer, ClientServicer, HealthServicer, AdminServicer
+9. gRPC server, created with fault_injector.server_interceptors()
+10. failure_detector.start(), then raft_node.start()
+
+Rules:
+- RaftNode creates every node-to-node channel with fault_injector.channel(...).
+- RaftNode uses clock.monotonic_ms() for timers and clock.now_ms() for timestamps.
+- ClientServicer calls clock.update(command.lamport_ts) on every request and
+  puts clock.tick() in every reply.
+- ClientServicer turns NotLeader into a Reply with status NOT_LEADER and the
+  leader_hint, and ProposeTimeout into a Reply with status UNAVAILABLE.
+
 ## Environment variables
 | Variable                | Default                                   | Used by    | Meaning                                    |
 |-------------------------|-------------------------------------------|------------|--------------------------------------------|
@@ -157,6 +199,9 @@ Constraints between the values:
 ## AI usage
 Start every AI session by pasting proto/kv.proto, common/interfaces.py and
 this file. Tell the AI not to modify them and to work only in your folder.
+
+## Changes in v0.3
+- Constructors and start-up order for node/main.py.
 
 ## Changes in v0.2
 - Rule 1: clock.monotonic_ms() for durations and timeouts (clock skew must not
