@@ -85,7 +85,11 @@ class FileStorage(Storage):
         return meta["term"], meta["voted_for"]
 
     def _load_log(self) -> list:
-        """Read every record, and set _offsets and _log_size to match."""
+        """Read every complete record, and set _offsets and _log_size to match.
+
+        A node killed in the middle of a write leaves a damaged record at the
+        end of the file. Reading stops there and the file is cut at that point.
+        """
         try:
             with open(self._log_path, "rb") as f:
                 log = f.read()
@@ -96,17 +100,25 @@ class FileStorage(Storage):
         offsets = []
         position = 0
         while position < len(log):
-            header = log[position:position + HEADER.size]
-            if len(header) < HEADER.size:
-                raise ValueError(f"damaged log record at byte {position}")
-            length, crc = HEADER.unpack(header)
             data_start = position + HEADER.size
+            if data_start > len(log):
+                break  # header cut short
+            length, crc = HEADER.unpack_from(log, position)
             data = log[data_start:data_start + length]
             if len(data) < length or zlib.crc32(data) != crc:
-                raise ValueError(f"damaged log record at byte {position}")
+                break  # data cut short or corrupt
+            if length == 0:
+                break  # zero bytes left by a power loss: CRC32 of b"" is 0
             entries.append(kv_pb2.LogEntry.FromString(data))
             offsets.append(position)
             position = data_start + length
+
+        if position < len(log):
+            # Cut the damaged part off, so the next append starts right after
+            # the last complete record.
+            with open(self._log_path, "r+b") as f:
+                f.truncate(position)
+                os.fsync(f.fileno())
 
         self._offsets = offsets
         self._log_size = position

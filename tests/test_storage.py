@@ -132,11 +132,65 @@ def test_failed_append_leaves_nothing_behind(tmp_path, monkeypatch):
     assert FileStorage(str(tmp_path)).load()[2] == expected
 
 
-def test_damaged_record_is_never_returned_as_data(tmp_path):
-    FileStorage(str(tmp_path)).append_entries(make_entries(1, 3))
+def assert_recovers(data_dir, last_index):
+    """A restart keeps entries 1..last_index, and appending works again."""
+    kept = make_entries(1, last_index)
+    restarted = FileStorage(str(data_dir))
+    assert restarted.load()[2] == kept
+
+    new = make_entries(last_index + 1, last_index + 2, term=2)
+    restarted.append_entries(new)
+    assert FileStorage(str(data_dir)).load()[2] == kept + new
+
+
+def test_record_cut_at_any_byte_is_dropped(tmp_path):
     log_path = tmp_path / "raft.log"
-    log = bytearray(log_path.read_bytes())
-    log[-1] ^= 0xFF  # flip the last byte of the last record
-    log_path.write_bytes(log)
-    with pytest.raises(ValueError, match="damaged log record"):
-        FileStorage(str(tmp_path))
+    storage = FileStorage(str(tmp_path))
+    storage.append_entries(make_entries(1, 3))
+    complete = log_path.read_bytes()
+    storage.append_entries(make_entries(4, 4))
+    record = log_path.read_bytes()[len(complete):]
+
+    # Covers a cut inside the header and a cut inside the data.
+    for cut in range(1, len(record)):
+        log_path.write_bytes(complete + record[:cut])
+        assert_recovers(tmp_path, last_index=3)
+
+
+@pytest.mark.parametrize("position", [
+    0,  # length
+    4,  # CRC32
+    8,  # first byte of the data
+    -1,  # last byte of the data
+])
+def test_corrupt_last_record_is_dropped(tmp_path, position):
+    log_path = tmp_path / "raft.log"
+    storage = FileStorage(str(tmp_path))
+    storage.append_entries(make_entries(1, 2))
+    complete = log_path.read_bytes()
+    storage.append_entries(make_entries(3, 3))
+    record = bytearray(log_path.read_bytes()[len(complete):])
+    record[position] ^= 0xFF
+    log_path.write_bytes(complete + record)
+    assert_recovers(tmp_path, last_index=2)
+
+
+def test_zero_bytes_at_the_end_are_dropped(tmp_path):
+    FileStorage(str(tmp_path)).append_entries(make_entries(1, 3))
+    with open(tmp_path / "raft.log", "ab") as f:
+        f.write(bytes(64))
+    assert_recovers(tmp_path, last_index=3)
+
+
+def test_damaged_only_record_gives_an_empty_log(tmp_path):
+    (tmp_path / "raft.log").write_bytes(b"\x00\x00")
+    assert_recovers(tmp_path, last_index=0)
+
+
+def test_damaged_part_is_cut_from_the_file(tmp_path):
+    log_path = tmp_path / "raft.log"
+    FileStorage(str(tmp_path)).append_entries(make_entries(1, 3))
+    complete = log_path.read_bytes()
+    log_path.write_bytes(complete + b"half a record")
+    FileStorage(str(tmp_path)).load()
+    assert log_path.read_bytes() == complete
