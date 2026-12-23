@@ -1,11 +1,18 @@
 """Tests for FileStorage. Opening a second FileStorage on the same folder
 stands in for a node restart."""
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import kv_pb2
 import pytest
 
 from role3_fault.storage import FileStorage
+
+
+@pytest.fixture(autouse=True)
+def default_fsync(monkeypatch):
+    """Ignore a STORAGE_FSYNC set in the developer's terminal."""
+    monkeypatch.delenv("STORAGE_FSYNC", raising=False)
 
 
 def make_entries(first, last, term=1):
@@ -259,3 +266,50 @@ def test_append_is_safe_after_a_failed_truncate(tmp_path, monkeypatch, failing_c
     storage.append_entries(make_entries(3, 3, term=2))
     expected = make_entries(1, 2) + make_entries(3, 3, term=2)
     assert FileStorage(str(tmp_path)).load()[2] == expected
+
+
+def test_threads_can_save_and_append_at_the_same_time(tmp_path):
+    storage = FileStorage(str(tmp_path))
+    entries = make_entries(1, 20)
+
+    def save(first_term):
+        for term in range(first_term, first_term + 10):
+            storage.save_term_and_vote(term, f"voted-in-{term}")
+
+    def append():
+        for entry in entries:
+            storage.append_entries([entry])
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        jobs = [pool.submit(save, first_term) for first_term in (1, 11, 21, 31)]
+        jobs.append(pool.submit(append))
+        for job in jobs:
+            job.result()  # raises here if the thread failed
+
+    term, voted_for, loaded = FileStorage(str(tmp_path)).load()
+    assert 1 <= term <= 40
+    assert voted_for == f"voted-in-{term}"  # the pair was never mixed
+    assert loaded == entries
+
+
+@pytest.mark.parametrize("value, expect_fsync", [
+    (None, True),  # not set: the default
+    ("true", True),
+    ("false", False),
+    ("False", False),
+    ("flase", True),  # a typo must not turn durability off
+])
+def test_storage_fsync_setting(tmp_path, monkeypatch, value, expect_fsync):
+    if value is not None:
+        monkeypatch.setenv("STORAGE_FSYNC", value)
+    calls = []
+    monkeypatch.setattr(os, "fsync", calls.append)
+
+    storage = FileStorage(str(tmp_path))
+    storage.save_term_and_vote(2, "node3")
+    storage.append_entries(make_entries(1, 3))
+    storage.truncate_from(3)
+
+    assert len(calls) == (3 if expect_fsync else 0)
+    # The data is saved either way.
+    assert FileStorage(str(tmp_path)).load() == (2, "node3", make_entries(1, 2))
