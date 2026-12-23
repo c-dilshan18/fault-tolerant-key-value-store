@@ -194,3 +194,68 @@ def test_damaged_part_is_cut_from_the_file(tmp_path):
     log_path.write_bytes(complete + b"half a record")
     FileStorage(str(tmp_path)).load()
     assert log_path.read_bytes() == complete
+
+
+def test_truncate_from_deletes_the_entry_and_all_after_it(tmp_path):
+    storage = FileStorage(str(tmp_path))
+    storage.append_entries(make_entries(1, 5))
+    storage.truncate_from(3)
+    assert FileStorage(str(tmp_path)).load()[2] == make_entries(1, 2)
+
+    # The same object continues at index 3, with entries of a newer term.
+    storage.append_entries(make_entries(3, 4, term=2))
+    expected = make_entries(1, 2) + make_entries(3, 4, term=2)
+    assert FileStorage(str(tmp_path)).load()[2] == expected
+
+
+def test_truncate_from_works_after_restart(tmp_path):
+    FileStorage(str(tmp_path)).append_entries(make_entries(1, 5))
+    FileStorage(str(tmp_path)).truncate_from(5)
+    assert FileStorage(str(tmp_path)).load()[2] == make_entries(1, 4)
+
+
+def test_truncate_from_1_empties_the_log(tmp_path):
+    storage = FileStorage(str(tmp_path))
+    storage.append_entries(make_entries(1, 5))
+    storage.truncate_from(1)
+    assert FileStorage(str(tmp_path)).load()[2] == []
+    storage.append_entries(make_entries(1, 1, term=2))
+    assert FileStorage(str(tmp_path)).load()[2] == make_entries(1, 1, term=2)
+
+
+def test_truncate_from_after_the_last_entry_does_nothing(tmp_path):
+    storage = FileStorage(str(tmp_path))
+    storage.truncate_from(1)  # empty log, no file yet
+    storage.append_entries(make_entries(1, 3))
+    storage.truncate_from(4)
+    assert FileStorage(str(tmp_path)).load()[2] == make_entries(1, 3)
+
+
+@pytest.mark.parametrize("index", [0, -1])
+def test_truncate_from_rejects_index_below_1(tmp_path, index):
+    storage = FileStorage(str(tmp_path))
+    storage.append_entries(make_entries(1, 3))
+    with pytest.raises(ValueError):
+        storage.truncate_from(index)
+    assert FileStorage(str(tmp_path)).load()[2] == make_entries(1, 3)
+
+
+@pytest.mark.parametrize("failing_call", ["open", "fsync"])
+def test_append_is_safe_after_a_failed_truncate(tmp_path, monkeypatch, failing_call):
+    storage = FileStorage(str(tmp_path))
+    storage.append_entries(make_entries(1, 5))
+
+    def fail(*args):
+        raise OSError("simulated disk error")
+
+    with monkeypatch.context() as patch:
+        if failing_call == "open":  # fails before the file is cut
+            patch.setattr("builtins.open", fail)
+        else:  # fails after the file is cut
+            patch.setattr(os, "fsync", fail)
+        with pytest.raises(OSError, match="simulated disk error"):
+            storage.truncate_from(3)
+
+    storage.append_entries(make_entries(3, 3, term=2))
+    expected = make_entries(1, 2) + make_entries(3, 3, term=2)
+    assert FileStorage(str(tmp_path)).load()[2] == expected

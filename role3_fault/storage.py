@@ -74,7 +74,15 @@ class FileStorage(Storage):
         self._log_size += len(records)
 
     def truncate_from(self, index: int) -> None:
-        raise NotImplementedError("truncating the log is not implemented yet")
+        if index < 1:
+            raise ValueError(f"log indexes start at 1, got {index}")
+        if index > len(self._offsets):
+            return  # nothing saved there
+        # Forget the entries before cutting the file. If the cut fails, the
+        # next append_entries() cuts the file at _log_size anyway.
+        self._log_size = self._offsets[index - 1]
+        del self._offsets[index - 1:]
+        self._cut_log(self._log_size)
 
     def _load_meta(self) -> tuple:
         try:
@@ -116,10 +124,14 @@ class FileStorage(Storage):
         if position < len(log):
             # Cut the damaged part off, so the next append starts right after
             # the last complete record.
-            with open(self._log_path, "r+b") as f:
-                f.truncate(position)
-                os.fsync(f.fileno())
+            self._cut_log(position)
 
         self._offsets = offsets
         self._log_size = position
         return entries
+
+    def _cut_log(self, size: int) -> None:
+        """Keep only the first size bytes of the log file."""
+        with open(self._log_path, "r+b") as f:
+            f.truncate(size)
+            os.fsync(f.fileno())
