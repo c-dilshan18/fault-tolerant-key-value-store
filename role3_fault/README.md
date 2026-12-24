@@ -12,17 +12,21 @@ Responsibilities:
 
 ## Classes other roles use
 
-Status: planned. Names and arguments are agreed here first so the wiring
-(node/) can be written in parallel. Rules for each class are in
-docs/CONTRACT.md.
+Status: planned, unless a class below says implemented. Names and arguments are
+agreed here first so the wiring (node/) can be written in parallel. Rules for
+each class are in docs/CONTRACT.md.
 
 ### FileStorage (storage.py) - implements Storage
+Status: implemented.
 ```python
 FileStorage(data_dir: str)
 ```
 - `data_dir`: folder for the saved term, vote and log (env DATA_DIR, e.g. /data).
 - Called by Raft: `load()`, `save_term_and_vote(term, voted_for)`,
   `append_entries(entries)`, `truncate_from(index)`.
+- Safe to call from several threads.
+- Env STORAGE_FSYNC=false skips fsync. Use it for latency measurements only:
+  saved data can then be lost in a power cut.
 
 ### FaultInjector (fault_injection.py)
 ```python
