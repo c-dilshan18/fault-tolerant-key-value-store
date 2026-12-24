@@ -29,12 +29,15 @@ FileStorage(data_dir: str)
   saved data can then be lost in a power cut.
 
 ### FaultInjector (fault_injection.py)
+Status: first version implemented. The method names are final. Clock skew works;
+blocked_peers, delay_ms and drop_rate are stored but not applied yet.
 ```python
 FaultInjector(node_id: str, clock)
 ```
 - `node_id`: this node's name (env NODE_ID), sent as x-node-id on every call.
 - `clock`: Role 1 Clock; SetFault's clock_offset_ms goes to `clock.set_offset_ms()`.
 - `channel(peer_id, address) -> grpc.Channel`: use for EVERY node-to-node channel.
+  The same peer always gets the same shared channel, so do not close it.
 - `server_interceptors() -> list`: pass to `grpc.server(..., interceptors=...)`.
 - `set_fault(config)`: apply a kv FaultConfig (called by AdminServicer).
 
@@ -52,6 +55,7 @@ HeartbeatFailureDetector(node_id: str, peers: dict, clock, fault_injector,
   `alive_peers()`.
 
 ### HealthServicer (health_service.py) - HealthService
+Status: implemented.
 ```python
 HealthServicer(node_id: str, clock)
 ```
