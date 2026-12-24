@@ -55,6 +55,7 @@ HeartbeatFailureDetector(node_id: str, peers: dict, clock, fault_injector,
   `alive_peers()`.
 
 ### HealthServicer (health_service.py) - HealthService
+Status: implemented.
 ```python
 HealthServicer(node_id: str, clock)
 ```
