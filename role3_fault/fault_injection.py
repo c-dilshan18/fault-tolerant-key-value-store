@@ -1,0 +1,78 @@
+"""Fault injection for node-to-node gRPC traffic.
+
+First version: every outgoing call says which node sent it. No faults yet.
+"""
+import threading
+from typing import NamedTuple, Optional
+
+import grpc
+
+# Metadata key that carries the sender's node id. gRPC needs it in lower case.
+NODE_ID_HEADER = "x-node-id"
+
+# While a peer is down, gRPC waits longer and longer between attempts to
+# reconnect: up to 2 minutes by default. A restarted node would then look dead
+# long after it is back. These options keep the wait at about 1 second.
+RECONNECT_OPTIONS = (
+    ("grpc.max_reconnect_backoff_ms", 1000),  # longest wait between attempts
+    ("grpc.min_reconnect_backoff_ms", 1000),  # time one attempt gets (default 20 s)
+)
+
+
+class _CallDetails(NamedTuple):
+    """The fields of grpc.ClientCallDetails. gRPC has no public class that can
+    be created with new values, so interceptors have to bring their own."""
+
+    method: str
+    timeout: Optional[float]
+    metadata: Optional[tuple]
+    credentials: Optional[grpc.CallCredentials]
+    wait_for_ready: Optional[bool]
+    compression: Optional[grpc.Compression]
+
+
+class _NodeIdInterceptor(grpc.UnaryUnaryClientInterceptor):
+    """Adds x-node-id to every call. All RPCs in kv.proto are unary-unary
+    (one request, one reply), so this one interceptor type covers them all."""
+
+    def __init__(self, node_id: str):
+        self._node_id = node_id
+
+    def intercept_unary_unary(self, continuation, client_call_details, request):
+        # The details belong to the caller, so change a copy. Metadata is None
+        # when the caller passed none.
+        metadata = tuple(client_call_details.metadata or ())
+        details = _CallDetails(
+            method=client_call_details.method,
+            timeout=client_call_details.timeout,
+            metadata=metadata + ((NODE_ID_HEADER, self._node_id),),
+            credentials=client_call_details.credentials,
+            wait_for_ready=client_call_details.wait_for_ready,
+            compression=client_call_details.compression,
+        )
+        return continuation(details, request)
+
+
+class FaultInjector:
+    """Creates the channels for all node-to-node calls (Raft and pings)."""
+
+    def __init__(self, node_id: str, clock):
+        self._node_id = node_id
+        self._clock = clock  # for clock_offset_ms in set_fault()
+        self._lock = threading.Lock()
+        self._channels = {}  # (peer_id, address) -> grpc.Channel
+
+    def channel(self, peer_id: str, address: str) -> grpc.Channel:
+        """Use for EVERY node-to-node channel (Raft and failure-detector pings).
+
+        Calling it again for the same peer returns the same channel. Raft and
+        the failure detector share it, so callers must not close it.
+        """
+        with self._lock:
+            key = (peer_id, address)
+            if key not in self._channels:
+                self._channels[key] = grpc.intercept_channel(
+                    grpc.insecure_channel(address, options=RECONNECT_OPTIONS),
+                    _NodeIdInterceptor(self._node_id),
+                )
+            return self._channels[key]
