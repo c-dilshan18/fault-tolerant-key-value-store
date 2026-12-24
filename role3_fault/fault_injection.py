@@ -1,11 +1,13 @@
 """Fault injection for node-to-node gRPC traffic.
 
-First version: every outgoing call says which node sent it. No faults yet.
+First version with the final method names. Every outgoing call says which node
+sent it, and clock skew works. Blocking, delays and drops are not applied yet.
 """
 import threading
 from typing import NamedTuple, Optional
 
 import grpc
+import kv_pb2
 
 # Metadata key that carries the sender's node id. gRPC needs it in lower case.
 NODE_ID_HEADER = "x-node-id"
@@ -53,14 +55,24 @@ class _NodeIdInterceptor(grpc.UnaryUnaryClientInterceptor):
         return continuation(details, request)
 
 
+class _PassThroughInterceptor(grpc.ServerInterceptor):
+    """Placeholder: lets every incoming call through. Calls from blocked peers
+    will be rejected here."""
+
+    def intercept_service(self, continuation, handler_call_details):
+        return continuation(handler_call_details)
+
+
 class FaultInjector:
-    """Creates the channels for all node-to-node calls (Raft and pings)."""
+    """Creates the channels for all node-to-node calls (Raft and pings), and
+    holds the faults that this node should inject."""
 
     def __init__(self, node_id: str, clock):
         self._node_id = node_id
-        self._clock = clock  # for clock_offset_ms in set_fault()
+        self._clock = clock
         self._lock = threading.Lock()
         self._channels = {}  # (peer_id, address) -> grpc.Channel
+        self._config = kv_pb2.FaultConfig()  # empty = no faults
 
     def channel(self, peer_id: str, address: str) -> grpc.Channel:
         """Use for EVERY node-to-node channel (Raft and failure-detector pings).
@@ -76,3 +88,17 @@ class FaultInjector:
                     _NodeIdInterceptor(self._node_id),
                 )
             return self._channels[key]
+
+    def server_interceptors(self) -> list:
+        """Pass to grpc.server(..., interceptors=fault_injector.server_interceptors())."""
+        return [_PassThroughInterceptor()]
+
+    def set_fault(self, config) -> None:
+        """Apply a kv FaultConfig. Called by AdminService.SetFault.
+
+        It replaces the whole previous config, so an empty one heals everything.
+        So far only clock_offset_ms has an effect; the rest is just stored.
+        """
+        with self._lock:
+            self._config = config
+            self._clock.set_offset_ms(config.clock_offset_ms)

@@ -1,0 +1,50 @@
+"""Fakes for role 3 tests, so they do not need the other roles' code."""
+import threading
+
+from common.interfaces import Clock
+
+
+class FakeClock(Clock):
+    """A clock that only moves when the test calls advance().
+
+    Tests of timeouts are then exact and do not have to sleep. The Lamport
+    counter has a lock because gRPC handlers use the clock from other threads.
+    """
+
+    def __init__(self, wall_ms: int = 1_000_000, monotonic_ms: int = 0):
+        self._wall_ms = wall_ms
+        self._monotonic_ms = monotonic_ms
+        self._offset_ms = 0
+        self._lamport = 0
+        self._lock = threading.Lock()
+
+    def advance(self, ms: int) -> None:
+        """Let ms milliseconds pass. Not part of Clock: only tests call it."""
+        self._wall_ms += ms
+        self._monotonic_ms += ms
+
+    def now_ms(self) -> int:
+        return self._wall_ms + self._offset_ms
+
+    def monotonic_ms(self) -> int:
+        return self._monotonic_ms  # never includes the offset
+
+    def set_offset_ms(self, offset_ms: int) -> None:
+        self._offset_ms = offset_ms
+
+    def offset_ms(self) -> int:
+        return self._offset_ms
+
+    def tick(self) -> int:
+        with self._lock:
+            self._lamport += 1
+            return self._lamport
+
+    def update(self, received: int) -> int:
+        with self._lock:
+            self._lamport = max(self._lamport, received) + 1
+            return self._lamport
+
+    def current(self) -> int:
+        with self._lock:
+            return self._lamport

@@ -6,6 +6,7 @@ import grpc
 import kv_pb2
 import kv_pb2_grpc
 import pytest
+from fakes_role3 import FakeClock
 
 from role3_fault.fault_injection import FaultInjector
 
@@ -37,8 +38,12 @@ def health():
 
 @pytest.fixture
 def address(health):
-    """Address of a running server that plays node2."""
-    server = grpc.server(ThreadPoolExecutor(max_workers=4))
+    """Address of a running server that plays node2, built like a real node:
+    with the interceptors of its own FaultInjector."""
+    server = grpc.server(
+        ThreadPoolExecutor(max_workers=4),
+        interceptors=FaultInjector("node2", FakeClock()).server_interceptors(),
+    )
     kv_pb2_grpc.add_HealthServiceServicer_to_server(health, server)
     port = server.add_insecure_port("127.0.0.1:0")  # 0 = any free port
     server.start()
@@ -47,8 +52,13 @@ def address(health):
 
 
 @pytest.fixture
-def injector():
-    return FaultInjector("node1", clock=None)  # channel() does not use the clock
+def clock():
+    return FakeClock()
+
+
+@pytest.fixture
+def injector(clock):
+    return FaultInjector("node1", clock)
 
 
 PING = kv_pb2.PingRequest(sender_id="node1", lamport_ts=7)
@@ -112,3 +122,44 @@ def test_keeps_retrying_a_dead_peer_about_every_second(injector):
             connection, _ = listener.accept()
             connection.close()
         call.cancel()
+
+
+def test_server_with_interceptors_still_answers(injector, address):
+    interceptors = injector.server_interceptors()
+    assert len(interceptors) == 1
+    assert isinstance(interceptors[0], grpc.ServerInterceptor)
+
+    channel = injector.channel("node2", address)  # this server uses them
+    assert kv_pb2_grpc.HealthServiceStub(channel).Ping(PING, timeout=5).node_id == "node2"
+
+    # A service the server does not have still gives the normal gRPC error.
+    with pytest.raises(grpc.RpcError) as error:
+        kv_pb2_grpc.RaftServiceStub(channel).RequestVote(kv_pb2.VoteRequest(), timeout=5)
+    assert error.value.code() == grpc.StatusCode.UNIMPLEMENTED
+
+
+def test_set_fault_skews_the_clock_and_an_empty_config_heals_it(injector, clock):
+    wall, monotonic = clock.now_ms(), clock.monotonic_ms()
+
+    injector.set_fault(kv_pb2.FaultConfig(clock_offset_ms=5000))
+    assert clock.offset_ms() == 5000
+    assert clock.now_ms() == wall + 5000
+    assert clock.monotonic_ms() == monotonic  # timeouts must not notice the skew
+
+    injector.set_fault(kv_pb2.FaultConfig(clock_offset_ms=-300))
+    assert clock.offset_ms() == -300  # replaced, not added
+
+    injector.set_fault(kv_pb2.FaultConfig())
+    assert clock.offset_ms() == 0
+
+
+def test_fake_clock_moves_only_by_hand_and_counts_lamport_time(clock):
+    wall = clock.now_ms()
+    assert clock.monotonic_ms() == 0
+    clock.advance(250)
+    assert (clock.now_ms(), clock.monotonic_ms()) == (wall + 250, 250)
+
+    assert clock.tick() == 1
+    assert clock.update(10) == 11  # the received value is ahead
+    assert clock.update(3) == 12  # the local value is ahead
+    assert clock.current() == 12
