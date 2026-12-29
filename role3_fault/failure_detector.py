@@ -2,6 +2,7 @@
 long they were silent. Every change to DOWN or UP is logged and remembered.
 """
 import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple
 
@@ -43,6 +44,10 @@ class HeartbeatFailureDetector(FailureDetector):
         self._last_heard_ms = self._all_just_heard()
         self._down = set()  # peers whose DOWN was recorded, but no UP since
         self._transitions = []
+        # Messages wait here in the order of their transitions: they are added
+        # under _lock, and written under _log_lock.
+        self._unlogged = deque()
+        self._log_lock = threading.Lock()
         self._thread = None  # the ping loop, while it is running
         self._stop_event = None  # set it to end that loop
 
@@ -134,47 +139,53 @@ class HeartbeatFailureDetector(FailureDetector):
 
     def _record_reply(self, peer_id: str) -> None:
         """Call when a peer has answered a ping."""
-        messages = []
         with self._lock:
             now = self._clock.monotonic_ms()
             # The reply may come after the timeout but before the ping loop
             # noticed the silence. is_alive() was False then, so record it.
             if peer_id not in self._down and not self._is_recent(peer_id, now):
-                messages.append(self._mark_down(peer_id, now))
+                self._mark_down(peer_id, now)
             self._last_heard_ms[peer_id] = now
             if peer_id in self._down:
                 self._down.remove(peer_id)
                 self._add_transition(peer_id, "UP", now)
-                messages.append(f"peer {peer_id} UP (rejoined)")
-        self._log(messages)
+                self._unlogged.append(f"peer {peer_id} UP (rejoined)")
+        self._write_log()
 
     def _record_silent_peers(self) -> None:
         """Record a DOWN for each peer whose timeout has passed since the last
         check. A peer that is already DOWN is not recorded again."""
         with self._lock:
             now = self._clock.monotonic_ms()
-            messages = [self._mark_down(peer_id, now) for peer_id in sorted(self._peers)
-                        if peer_id not in self._down and not self._is_recent(peer_id, now)]
-        self._log(messages)
+            for peer_id in sorted(self._peers):
+                if peer_id not in self._down and not self._is_recent(peer_id, now):
+                    self._mark_down(peer_id, now)
+        self._write_log()
 
-    def _mark_down(self, peer_id: str, now: int) -> str:
-        """Returns the message to log. The caller must hold the lock."""
+    def _mark_down(self, peer_id: str, now: int) -> None:
+        """The caller must hold the lock."""
         self._down.add(peer_id)
         self._add_transition(peer_id, "DOWN", now)
-        return f"peer {peer_id} DOWN (silent {now - self._last_heard_ms[peer_id]} ms)"
+        self._unlogged.append(
+            f"peer {peer_id} DOWN (silent {now - self._last_heard_ms[peer_id]} ms)")
 
     def _add_transition(self, peer_id: str, state: str, now: int) -> None:
         """The caller must hold the lock."""
         self._transitions.append(Transition(peer_id, state, now, self._clock.now_ms()))
 
-    def _log(self, messages: list) -> None:
-        """Call without the lock: writing a log can be slow, and Raft must not
-        wait for it in alive_peers()."""
-        for message in messages:
-            if self._logger is not None:
-                self._logger.log(message)
-            else:
-                print(message, flush=True)
+    def _write_log(self) -> None:
+        """Write the waiting messages, oldest first. Call without _lock: writing
+        a log can be slow, and Raft must not wait for it in alive_peers().
+
+        Only one thread writes at a time. Otherwise a ping reply could log a
+        peer's UP before the ping loop has logged the DOWN that came first."""
+        with self._log_lock:
+            while self._unlogged:
+                message = self._unlogged.popleft()
+                if self._logger is not None:
+                    self._logger.log(message)
+                else:
+                    print(message, flush=True)
 
     def _is_recent(self, peer_id: str, now: int) -> bool:
         """The caller must hold the lock."""
