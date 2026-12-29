@@ -32,15 +32,21 @@ FileStorage(data_dir: str)
 Status: first version implemented. The method names are final. Clock skew works;
 blocked_peers, delay_ms and drop_rate are stored but not applied yet.
 ```python
-FaultInjector(node_id: str, clock)
+FaultInjector(node_id: str, clock, logger=None, rng=None)
 ```
 - `node_id`: this node's name (env NODE_ID), sent as x-node-id on every call.
 - `clock`: Role 1 Clock; SetFault's clock_offset_ms goes to `clock.set_offset_ms()`.
+- `logger`: Role 1 NodeLogger. Each `set_fault()` is logged through `logger.log(...)`,
+  or printed without a logger.
+- `rng`: a `random.Random` that decides which calls to drop. Only tests need it.
 - `channel(peer_id, address) -> grpc.Channel`: use for EVERY node-to-node channel.
   The same peer always gets the same shared channel, so do not close it.
   A different address for a known peer raises ValueError.
 - `server_interceptors() -> list`: pass to `grpc.server(..., interceptors=...)`.
-- `set_fault(config)`: apply a kv FaultConfig (called by AdminServicer).
+- `set_fault(config)`: apply a kv FaultConfig (called by AdminServicer). It
+  replaces the previous config, so an empty one heals everything. A negative
+  delay_ms or a drop_rate outside 0 to 1 raises ValueError and changes nothing.
+- `faults()`: the current `(blocked_peers, delay_ms, drop_rate)`.
 
 ### HeartbeatFailureDetector (failure_detector.py) - implements FailureDetector
 Status: implemented.

@@ -1,8 +1,9 @@
 """Fault injection for node-to-node gRPC traffic.
 
-First version with the final method names. Every outgoing call says which node
-sent it, and clock skew works. Blocking, delays and drops are not applied yet.
+Every outgoing call says which node sent it, and clock skew works. The other
+faults are stored, but blocking, delays and drops are not applied to calls yet.
 """
+import random
 import threading
 from typing import NamedTuple, Optional
 
@@ -19,6 +20,15 @@ RECONNECT_OPTIONS = (
     ("grpc.max_reconnect_backoff_ms", 1000),  # longest wait between attempts
     ("grpc.min_reconnect_backoff_ms", 1000),  # time one attempt gets (default 20 s)
 )
+
+
+class Faults(NamedTuple):
+    """The faults for node-to-node calls. It cannot be changed, only replaced as
+    a whole, so nobody can see half of an old config and half of a new one."""
+
+    blocked_peers: frozenset = frozenset()
+    delay_ms: int = 0
+    drop_rate: float = 0.0  # 0 = drop nothing, 1 = drop every call
 
 
 class _CallDetails(NamedTuple):
@@ -67,12 +77,16 @@ class FaultInjector:
     """Creates the channels for all node-to-node calls (Raft and pings), and
     holds the faults that this node should inject."""
 
-    def __init__(self, node_id: str, clock):
+    def __init__(self, node_id: str, clock, logger=None, rng=None):
         self._node_id = node_id
         self._clock = clock
+        self._logger = logger
+        # Will decide which calls to drop. Tests pass a random.Random with a
+        # fixed seed, so that they always get the same drops.
+        self._rng = rng if rng is not None else random.Random()
         self._lock = threading.Lock()
         self._channels = {}  # peer_id -> (address, grpc.Channel)
-        self._config = kv_pb2.FaultConfig()  # empty = no faults
+        self._faults = Faults()  # none
 
     def channel(self, peer_id: str, address: str) -> grpc.Channel:
         """Use for EVERY node-to-node channel (Raft and failure-detector pings).
@@ -104,8 +118,35 @@ class FaultInjector:
         """Apply a kv FaultConfig. Called by AdminService.SetFault.
 
         It replaces the whole previous config, so an empty one heals everything.
-        So far only clock_offset_ms has an effect; the rest is just stored.
+        An impossible value raises ValueError and changes nothing.
         """
+        if config.delay_ms < 0:
+            raise ValueError(f"delay_ms must not be negative, got {config.delay_ms}")
+        if not 0 <= config.drop_rate <= 1:
+            raise ValueError(f"drop_rate must be from 0 to 1, got {config.drop_rate}")
+        # Copy the values: the caller may change its config object later.
+        faults = Faults(frozenset(config.blocked_peers), config.delay_ms, config.drop_rate)
+        offset_ms = config.clock_offset_ms
         with self._lock:
-            self._config = config
-            self._clock.set_offset_ms(config.clock_offset_ms)
+            # Both under one lock, so that with two calls at the same time the
+            # faults and the clock offset come from the same config.
+            self._faults = faults
+            self._clock.set_offset_ms(offset_ms)
+        self._log(faults, offset_ms)  # without the lock: logging can be slow
+
+    def faults(self) -> Faults:
+        """The current faults. Read them once per call and use that result."""
+        with self._lock:
+            return self._faults
+
+    def _log(self, faults: Faults, offset_ms: int) -> None:
+        if faults == Faults() and offset_ms == 0:
+            message = "faults cleared"
+        else:
+            blocked = ",".join(sorted(faults.blocked_peers)) or "none"
+            message = (f"faults set: blocked={blocked} delay={faults.delay_ms} ms "
+                       f"drop={faults.drop_rate} skew={offset_ms} ms")
+        if self._logger is not None:
+            self._logger.log(message)
+        else:
+            print(message, flush=True)

@@ -1,14 +1,15 @@
 """Tests for FaultInjector, using real gRPC calls to a server in this process."""
 import socket
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import grpc
 import kv_pb2
 import kv_pb2_grpc
 import pytest
-from fakes_role3 import FakeClock
+from fakes_role3 import FakeClock, FakeLogger
 
-from role3_fault.fault_injection import FaultInjector
+from role3_fault.fault_injection import FaultInjector, Faults
 
 
 class RecordingHealthServicer(kv_pb2_grpc.HealthServiceServicer):
@@ -159,6 +160,122 @@ def test_set_fault_skews_the_clock_and_an_empty_config_heals_it(injector, clock)
 
     injector.set_fault(kv_pb2.FaultConfig())
     assert clock.offset_ms() == 0
+
+
+PARTITION = kv_pb2.FaultConfig(
+    blocked_peers=["node3", "node2"], delay_ms=50, drop_rate=0.25, clock_offset_ms=5000)
+
+
+def test_faults_are_stored_and_an_empty_config_heals_them(injector):
+    assert injector.faults() == Faults()  # no faults at the start
+
+    injector.set_fault(PARTITION)
+    assert injector.faults() == Faults(frozenset({"node2", "node3"}), 50, 0.25)
+
+    injector.set_fault(kv_pb2.FaultConfig())
+    assert injector.faults() == Faults()
+
+
+def test_a_new_config_replaces_the_old_one(injector, clock):
+    injector.set_fault(PARTITION)
+    injector.set_fault(kv_pb2.FaultConfig(blocked_peers=["node4"]))
+    assert injector.faults() == Faults(blocked_peers=frozenset({"node4"}))
+    assert clock.offset_ms() == 0
+
+
+def test_changing_the_config_object_later_has_no_effect(injector):
+    config = kv_pb2.FaultConfig(blocked_peers=["node2"])
+    injector.set_fault(config)
+    config.blocked_peers.append("node3")
+    assert injector.faults().blocked_peers == {"node2"}
+
+
+@pytest.mark.parametrize("bad_values, field", [
+    ({"delay_ms": -1}, "delay_ms"),
+    ({"drop_rate": -0.1}, "drop_rate"),
+    ({"drop_rate": 20}, "drop_rate"),  # meant as a percentage
+    ({"drop_rate": float("nan")}, "drop_rate"),
+])
+def test_an_impossible_config_is_rejected_and_changes_nothing(clock, bad_values, field):
+    logger = FakeLogger()
+    injector = FaultInjector("node1", clock, logger)
+    injector.set_fault(PARTITION)
+    before = injector.faults()
+    logger.messages.clear()
+
+    with pytest.raises(ValueError, match=field):
+        injector.set_fault(kv_pb2.FaultConfig(clock_offset_ms=1, **bad_values))
+    assert injector.faults() == before
+    assert clock.offset_ms() == 5000
+    assert logger.messages == []
+
+
+@pytest.mark.parametrize("drop_rate", [0, 1])
+def test_drop_rate_limits_are_allowed(injector, drop_rate):
+    injector.set_fault(kv_pb2.FaultConfig(drop_rate=drop_rate))
+    assert injector.faults().drop_rate == drop_rate
+
+
+def test_each_change_is_logged_once(clock):
+    logger = FakeLogger()
+    injector = FaultInjector("node1", clock, logger)
+    injector.set_fault(PARTITION)
+    injector.set_fault(kv_pb2.FaultConfig(clock_offset_ms=-300))  # only skew
+    injector.set_fault(kv_pb2.FaultConfig())
+    assert logger.messages == [
+        "faults set: blocked=node2,node3 delay=50 ms drop=0.25 skew=5000 ms",
+        "faults set: blocked=none delay=0 ms drop=0.0 skew=-300 ms",
+        "faults cleared",
+    ]
+
+
+def test_without_a_logger_changes_are_printed(injector, capsys):
+    injector.set_fault(kv_pb2.FaultConfig())
+    assert capsys.readouterr().out == "faults cleared\n"
+
+
+def test_threads_never_see_a_mix_of_two_configs():
+    """Every value of config number i is made from i, so a mix would show."""
+    def config(i):
+        return kv_pb2.FaultConfig(blocked_peers=[f"node{i}"], delay_ms=i, drop_rate=i / 100)
+
+    def expected(i):
+        return Faults(frozenset({f"node{i}"}), i, i / 100)
+
+    injector = FaultInjector("node1", FakeClock(), FakeLogger())
+    injector.set_fault(config(1))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        changes = [pool.submit(injector.set_fault, config(i)) for i in range(1, 101)]
+        while not all(change.done() for change in changes):
+            seen = injector.faults()
+            assert seen == expected(seen.delay_ms)
+    for change in changes:
+        change.result()  # raises if set_fault() failed
+
+
+def test_faults_and_clock_offset_come_from_the_same_config():
+    """The first set_fault() is held up inside the clock while a second one
+    starts. The second must wait, or the first would overwrite its offset."""
+    first_is_in, second_is_done = threading.Event(), threading.Event()
+
+    class HoldingClock(FakeClock):
+        def set_offset_ms(self, offset_ms):
+            if offset_ms == 1:
+                first_is_in.set()
+                second_is_done.wait(0.3)  # runs out when the lock works
+            super().set_offset_ms(offset_ms)
+            if offset_ms == 2:
+                second_is_done.set()
+
+    clock = HoldingClock()
+    injector = FaultInjector("node1", clock, FakeLogger())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(injector.set_fault, kv_pb2.FaultConfig(delay_ms=1, clock_offset_ms=1))
+        assert first_is_in.wait(5)
+        second = pool.submit(injector.set_fault, kv_pb2.FaultConfig(delay_ms=2, clock_offset_ms=2))
+        first.result()
+        second.result()
+    assert (injector.faults().delay_ms, clock.offset_ms()) == (2, 2)
 
 
 def test_fake_clock_moves_only_by_hand_and_counts_lamport_time(clock):
