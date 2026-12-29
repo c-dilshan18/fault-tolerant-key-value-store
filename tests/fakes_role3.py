@@ -2,7 +2,7 @@
 import threading
 import time
 
-from common.interfaces import Clock
+from common.interfaces import Clock, Consensus, FailureDetector, StateMachine
 
 
 class FakeClock(Clock):
@@ -67,6 +67,70 @@ class FakeLogger:
 
     def log(self, message, term=0, role="-"):
         self.messages.append(message)
+
+
+class FakeConsensus(Consensus):
+    """A follower with fixed values. Each value is different, so a test notices
+    when two of them are mixed up. Tests may set leader."""
+
+    def __init__(self, leader="node3"):
+        self.leader = leader  # None = no known leader
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+    def propose(self, command, timeout_s: float = 2.0):
+        raise NotImplementedError("role 3 never proposes commands")
+
+    def is_leader(self) -> bool:
+        return False
+
+    def leader_id(self):
+        return self.leader
+
+    def current_term(self) -> int:
+        return 4
+
+    def role(self) -> str:
+        return "follower"
+
+    def commit_index(self) -> int:
+        return 17
+
+    def last_log_index(self) -> int:
+        return 19
+
+
+class FakeFailureDetector(FailureDetector):
+    """The given peers are alive, all others are not."""
+
+    def __init__(self, alive=()):
+        self.alive = sorted(alive)
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+    def is_alive(self, peer_id: str) -> bool:
+        return peer_id in self.alive
+
+    def alive_peers(self) -> list:
+        return list(self.alive)
+
+
+class FakeStateMachine(StateMachine):
+    """Stores nothing, but has a digest."""
+
+    def apply(self, command):
+        raise NotImplementedError("role 3 never applies commands")
+
+    def digest(self) -> str:
+        return "abc123"
 
 
 def wait_until(condition, timeout_s=5):

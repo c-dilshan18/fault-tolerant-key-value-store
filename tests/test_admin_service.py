@@ -5,7 +5,8 @@ import grpc
 import kv_pb2
 import kv_pb2_grpc
 import pytest
-from fakes_role3 import FakeClock, FakeLogger
+from fakes_role3 import (FakeClock, FakeConsensus, FakeFailureDetector, FakeLogger,
+                         FakeStateMachine)
 
 from role3_fault.admin_service import AdminServicer
 from role3_fault.fault_injection import FaultInjector, Faults
@@ -24,10 +25,9 @@ class FakeFaultInjector:
         self.configs.append(config)
 
 
-def make_servicer(clock, fault_injector):
-    # SetFault does not use the other parts of the node.
-    return AdminServicer("node1", consensus=None, clock=clock, failure_detector=None,
-                         state_machine=None, fault_injector=fault_injector)
+def make_servicer(clock, fault_injector, consensus=None, alive=("node2", "node3")):
+    return AdminServicer("node1", consensus or FakeConsensus(), clock,
+                         FakeFailureDetector(alive), FakeStateMachine(), fault_injector)
 
 
 @pytest.fixture
@@ -81,3 +81,31 @@ def test_an_impossible_config_is_answered_with_invalid_argument(stub, injector, 
     # The old faults stay in place.
     assert injector.faults() == before
     assert clock.offset_ms() == 5000
+
+
+def test_get_status_over_grpc_fills_every_field(stub, clock):
+    clock.update(41)  # the Lamport clock jumps to 42
+    clock.set_offset_ms(-300)
+
+    status = stub.GetStatus(kv_pb2.Empty(), timeout=5)
+    assert status == kv_pb2.NodeStatus(
+        node_id="node1", role="follower", term=4, leader_id="node3",
+        commit_index=17, last_log_index=19, lamport=42, clock_offset_ms=-300,
+        alive_peers=["node2", "node3"], digest="abc123")
+    # A field added to the proto later must not be forgotten here. ListFields()
+    # leaves out fields that still have their default value.
+    assert len(status.ListFields()) == len(kv_pb2.NodeStatus.DESCRIPTOR.fields)
+    assert clock.current() == 42  # asking for the status is not an event
+
+
+def test_get_status_without_a_leader_and_alive_peers(clock, injector):
+    """For example a node that is cut off from all others."""
+    servicer = make_servicer(clock, injector, FakeConsensus(leader=None), alive=())
+    status = servicer.GetStatus(kv_pb2.Empty(), context=None)
+    assert status.leader_id == ""
+    assert status.alive_peers == []
+
+
+def test_get_status_shows_the_skew_from_set_fault(stub):
+    stub.SetFault(CONFIG, timeout=5)
+    assert stub.GetStatus(kv_pb2.Empty(), timeout=5).clock_offset_ms == 5000
