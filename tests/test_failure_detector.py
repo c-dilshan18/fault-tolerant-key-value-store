@@ -1,7 +1,9 @@
 """Tests for HeartbeatFailureDetector's peer table and its DOWN and UP records.
 FakeClock moves the time, so nothing here sleeps or uses the network."""
+import threading
+
 import pytest
-from fakes_role3 import FakeClock, FakeLogger
+from fakes_role3 import FakeClock, FakeLogger, wait_until
 
 from role3_fault.failure_detector import HeartbeatFailureDetector
 from role3_fault.fault_injection import FaultInjector
@@ -147,6 +149,38 @@ def test_logging_does_not_hold_the_lock(detector, clock, logger):
     detector._record_silent_peers()
     detector._record_reply("node2")
     assert lock_was_held == [False] * 4  # three DOWN, one UP
+
+
+def test_changes_are_logged_in_the_order_they_happened(detector, clock, logger):
+    """A reply that arrives while a DOWN is still being logged must not get its
+    UP into the log first."""
+    writing, may_write = threading.Event(), threading.Event()
+    write = logger.log
+
+    def slow_log(message):
+        if not writing.is_set():  # only the first message is slow
+            writing.set()
+            may_write.wait(10)
+        write(message)
+
+    logger.log = slow_log
+    clock.advance(TIMEOUT_MS + 1)
+    silence = threading.Thread(target=detector._record_silent_peers)
+    silence.start()
+    assert writing.wait(10)  # the DOWN of node2 is recorded, but not logged yet
+    reply = threading.Thread(target=detector._record_reply, args=("node2",))
+    reply.start()
+    # The UP is recorded without waiting for the slow logger.
+    wait_until(lambda: detector.transitions()[-1].state == "UP")
+    reply.join(0.2)  # enough time to log the UP too early, if that were possible
+    may_write.set()
+    silence.join(10)
+    reply.join(10)
+
+    recorded = [f"peer {t.peer} {t.state}" for t in detector.transitions()]
+    assert recorded == ["peer node2 DOWN", "peer node3 DOWN", "peer node4 DOWN",
+                        "peer node2 UP"]
+    assert [message.split(" (")[0] for message in logger.messages] == recorded
 
 
 def test_without_a_logger_changes_are_printed(clock, capsys):
