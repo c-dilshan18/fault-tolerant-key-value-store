@@ -8,6 +8,7 @@ from common.errors import NotLeader
 from node.client_service import ClientServicer
 from node.fakes import FakeAdminServicer, FakeClock, FakeConsensus, FakeStateMachine
 from node.main import parse_peers
+from role3_fault.fault_injection import FaultInjector
 
 
 class AbortCalled(Exception):
@@ -93,7 +94,7 @@ def test_parse_peers():
 def test_admin_status_and_skew():
     clock, sm = FakeClock(), FakeStateMachine()
     consensus = FakeConsensus("node1", sm)
-    admin = FakeAdminServicer("node1", clock, consensus, sm)
+    admin = FakeAdminServicer("node1", clock, consensus, sm, FaultInjector("node1", clock))
     admin.SetFault(kv_pb2.FaultConfig(clock_offset_ms=5000), FakeContext())
     status = admin.GetStatus(kv_pb2.Empty(), FakeContext())
     assert (status.node_id, status.role, status.clock_offset_ms) == ("node1", "leader", 5000)

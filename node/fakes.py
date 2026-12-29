@@ -146,16 +146,18 @@ class FakeHealthServicer(kv_pb2_grpc.HealthServiceServicer):
 
 
 class FakeAdminServicer(kv_pb2_grpc.AdminServiceServicer):
-    """GetStatus reports the node's state; SetFault only applies the clock skew."""
+    """GetStatus reports the node's state; SetFault passes every fault on to the
+    FaultInjector."""
 
-    def __init__(self, node_id, clock, consensus, state_machine):
+    def __init__(self, node_id, clock, consensus, state_machine, fault_injector):
         self._node_id = node_id
         self._clock = clock
         self._consensus = consensus
         self._sm = state_machine
+        self._fault_injector = fault_injector
 
     def SetFault(self, request, context):
-        self._clock.set_offset_ms(request.clock_offset_ms)
+        self._fault_injector.set_fault(request)
         return kv_pb2.Empty()
 
     def GetStatus(self, request, context):
