@@ -83,10 +83,12 @@ HealthServicer(node_id: str, clock)
 - Answers Ping from other nodes' failure detectors.
 
 ### AdminServicer (admin_service.py) - AdminService
+Status: SetFault implemented, GetStatus planned (answers UNIMPLEMENTED until then).
 ```python
 AdminServicer(node_id: str, consensus, clock, failure_detector, state_machine, fault_injector)
 ```
-- `SetFault`: passes the config to `fault_injector.set_fault()`.
+- `SetFault`: passes the config to `fault_injector.set_fault()`. An impossible
+  config is answered with INVALID_ARGUMENT and changes nothing.
 - `GetStatus`: reads role, term, leader, commit and log index from `consensus`,
   Lamport value and offset from `clock`, `alive_peers()` from
   `failure_detector` and `digest()` from `state_machine`.
