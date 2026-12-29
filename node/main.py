@@ -1,9 +1,9 @@
 """Entry point of one node: python -m node.main
 
 Reads its configuration from environment variables (docs/CONTRACT.md) and
-starts the gRPC server. Fault injection and failure detection are real; the
-other parts are still fakes from node/fakes.py. The real parts replace them one
-at a time, in the start-up order written in the contract."""
+starts the gRPC server. Fault injection, failure detection and AdminService are
+real; the other parts are still fakes from node/fakes.py. The real parts replace
+them one at a time, in the start-up order written in the contract."""
 import os
 import signal
 from concurrent import futures
@@ -13,8 +13,8 @@ import grpc
 import kv_pb2_grpc
 
 from node.client_service import ClientServicer
-from node.fakes import (FakeAdminServicer, FakeClock, FakeConsensus, FakeHealthServicer,
-                        FakeStateMachine)
+from node.fakes import FakeClock, FakeConsensus, FakeHealthServicer, FakeStateMachine
+from role3_fault.admin_service import AdminServicer
 from role3_fault.failure_detector import HeartbeatFailureDetector
 from role3_fault.fault_injection import FaultInjector
 
@@ -55,7 +55,8 @@ def build_server(node_id, port, peers):
     kv_pb2_grpc.add_ClientServiceServicer_to_server(ClientServicer(consensus, clock), server)
     kv_pb2_grpc.add_HealthServiceServicer_to_server(FakeHealthServicer(node_id, clock), server)
     kv_pb2_grpc.add_AdminServiceServicer_to_server(
-        FakeAdminServicer(node_id, clock, consensus, state_machine, fault_injector), server)
+        AdminServicer(node_id, consensus, clock, failure_detector, state_machine,
+                      fault_injector), server)
     bound = server.add_insecure_port("[::]:%d" % port)
     return server, clock, consensus, failure_detector, bound
 

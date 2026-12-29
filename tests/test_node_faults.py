@@ -1,7 +1,7 @@
 """SetFault on running nodes: three nodes built by node/main.py, with real gRPC.
 
-The faults are set the way a fault script does it, through AdminService. What
-they do is seen in which peers each node's failure detector finds alive."""
+The faults are set and their effect is read the way a script does it: with
+SetFault and GetStatus. Each node reports which peers it finds alive."""
 import socket
 
 import grpc
@@ -30,33 +30,37 @@ class Cluster:
     def __init__(self):
         addresses = {node_id: f"127.0.0.1:{port}"
                      for node_id, port in zip(NODE_IDS, free_ports(len(NODE_IDS)))}
-        self._servers, self._detectors, self._channels = [], {}, {}
+        self._servers, self._detectors, self._channels = [], [], {}
         for node_id, address in addresses.items():
             peers = {p: a for p, a in addresses.items() if p != node_id}
             server, _, _, detector, _ = build_server(
                 node_id, int(address.split(":")[1]), peers)
             server.start()
             self._servers.append(server)
-            self._detectors[node_id] = detector
+            self._detectors.append(detector)
             self._channels[node_id] = grpc.insecure_channel(address)
-        for detector in self._detectors.values():
+        for detector in self._detectors:
             detector.start()
 
     def set_fault(self, node_id, **faults):
         stub = kv_pb2_grpc.AdminServiceStub(self._channels[node_id])
         stub.SetFault(kv_pb2.FaultConfig(**faults), timeout=5)
 
+    def status(self, node_id):
+        stub = kv_pb2_grpc.AdminServiceStub(self._channels[node_id])
+        return stub.GetStatus(kv_pb2.Empty(), timeout=5)
+
     def put(self, node_id):
         stub = kv_pb2_grpc.ClientServiceStub(self._channels[node_id])
         return stub.Execute(kv_pb2.Command(op="PUT", key="a", value="1"), timeout=5).status
 
     def wait_until_alive(self, expected):
-        """Wait until every node sees exactly the expected peers."""
-        wait_until(lambda: {node_id: detector.alive_peers() for node_id, detector
-                            in self._detectors.items()} == expected, timeout_s=15)
+        """Wait until every node reports exactly the expected peers."""
+        wait_until(lambda: {node_id: list(self.status(node_id).alive_peers)
+                            for node_id in NODE_IDS} == expected, timeout_s=15)
 
     def stop(self):
-        for detector in self._detectors.values():
+        for detector in self._detectors:
             detector.stop()
         for server in self._servers:
             server.stop(grace=None).wait()
@@ -95,3 +99,16 @@ def test_drop_and_delay_apply_to_the_outgoing_calls_of_a_running_node(cluster, f
 
     cluster.set_fault("node1")
     cluster.wait_until_alive(EVERYONE)
+
+
+def test_get_status_reports_the_state_of_a_running_node(cluster):
+    before = cluster.status("node1")
+    assert cluster.put("node1") == "OK"
+    cluster.set_fault("node1", clock_offset_ms=5000)
+
+    status = cluster.status("node1")
+    assert (status.node_id, status.role, status.leader_id) == ("node1", "leader", "node1")
+    assert status.commit_index == before.commit_index + 1
+    assert status.digest != before.digest
+    assert status.clock_offset_ms == 5000
+    assert cluster.status("node2").clock_offset_ms == 0
