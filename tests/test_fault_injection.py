@@ -101,6 +101,14 @@ def test_one_channel_per_peer(injector):
     assert injector.channel("node3", "localhost:50053") is not channel
 
 
+def test_a_different_address_for_a_known_peer_is_rejected(injector):
+    channel = injector.channel("node2", "localhost:50052")
+    with pytest.raises(ValueError, match="node2.*localhost:50052.*localhost:60000"):
+        injector.channel("node2", "localhost:60000")
+    # The first channel stays in use.
+    assert injector.channel("node2", "localhost:50052") is channel
+
+
 def test_threads_get_the_same_channel(injector):
     with ThreadPoolExecutor(max_workers=8) as pool:
         channels = list(pool.map(

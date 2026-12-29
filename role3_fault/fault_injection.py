@@ -71,7 +71,7 @@ class FaultInjector:
         self._node_id = node_id
         self._clock = clock
         self._lock = threading.Lock()
-        self._channels = {}  # (peer_id, address) -> grpc.Channel
+        self._channels = {}  # peer_id -> (address, grpc.Channel)
         self._config = kv_pb2.FaultConfig()  # empty = no faults
 
     def channel(self, peer_id: str, address: str) -> grpc.Channel:
@@ -79,15 +79,22 @@ class FaultInjector:
 
         Calling it again for the same peer returns the same channel. Raft and
         the failure detector share it, so callers must not close it.
+
+        Peer addresses are fixed (env PEERS), so a different address for a
+        known peer is a mistake in the caller and raises ValueError.
         """
         with self._lock:
-            key = (peer_id, address)
-            if key not in self._channels:
-                self._channels[key] = grpc.intercept_channel(
+            if peer_id not in self._channels:
+                channel = grpc.intercept_channel(
                     grpc.insecure_channel(address, options=RECONNECT_OPTIONS),
                     _NodeIdInterceptor(self._node_id),
                 )
-            return self._channels[key]
+                self._channels[peer_id] = (address, channel)
+            known_address, channel = self._channels[peer_id]
+            if address != known_address:
+                raise ValueError(
+                    f"{peer_id} already has a channel to {known_address}, got {address}")
+            return channel
 
     def server_interceptors(self) -> list:
         """Pass to grpc.server(..., interceptors=fault_injector.server_interceptors())."""

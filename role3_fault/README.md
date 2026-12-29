@@ -38,6 +38,7 @@ FaultInjector(node_id: str, clock)
 - `clock`: Role 1 Clock; SetFault's clock_offset_ms goes to `clock.set_offset_ms()`.
 - `channel(peer_id, address) -> grpc.Channel`: use for EVERY node-to-node channel.
   The same peer always gets the same shared channel, so do not close it.
+  A different address for a known peer raises ValueError.
 - `server_interceptors() -> list`: pass to `grpc.server(..., interceptors=...)`.
 - `set_fault(config)`: apply a kv FaultConfig (called by AdminServicer).
 
