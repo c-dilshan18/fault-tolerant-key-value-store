@@ -1,7 +1,8 @@
 """Fault injection for node-to-node gRPC traffic.
 
 Every outgoing call says which node sent it, and can be blocked, dropped or
-delayed. Clock skew works too. Incoming calls are not blocked yet.
+delayed. Incoming calls from blocked peers are rejected, so blocking a peer on
+one node cuts the traffic in both directions. Clock skew is passed to the clock.
 """
 import random
 import threading
@@ -13,6 +14,10 @@ import kv_pb2
 
 # Metadata key that carries the sender's node id. gRPC needs it in lower case.
 NODE_ID_HEADER = "x-node-id"
+
+# Calls to these services are never blocked: clients must be able to reach every
+# node, and an admin must always be able to send "heal".
+NEVER_BLOCKED = ("/kv.ClientService/", "/kv.AdminService/")
 
 # While a peer is down, gRPC waits longer and longer between attempts to
 # reconnect: up to 2 minutes by default. A restarted node would then look dead
@@ -112,12 +117,28 @@ class _OutgoingInterceptor(grpc.UnaryUnaryClientInterceptor):
         return timeout - delay
 
 
-class _PassThroughInterceptor(grpc.ServerInterceptor):
-    """Placeholder: lets every incoming call through. Calls from blocked peers
-    will be rejected here."""
+class _IncomingInterceptor(grpc.ServerInterceptor):
+    """Rejects node-to-node calls from blocked peers. Drops and delays are not
+    applied here: the sender does that, and doing it twice would double them."""
+
+    def __init__(self, node_id: str, get_faults):
+        self._node_id = node_id
+        self._get_faults = get_faults
 
     def intercept_service(self, continuation, handler_call_details):
-        return continuation(handler_call_details)
+        """Returns the handler that will answer this call."""
+        if handler_call_details.method.startswith(NEVER_BLOCKED):
+            return continuation(handler_call_details)
+        # A call without the header did not come from a node, so let it through.
+        sender = dict(handler_call_details.invocation_metadata).get(NODE_ID_HEADER)
+        if sender not in self._get_faults().blocked_peers:
+            return continuation(handler_call_details)
+
+        def reject(request, context):
+            context.abort(grpc.StatusCode.UNAVAILABLE,
+                          f"fault injection: {self._node_id} blocks {sender}")
+
+        return grpc.unary_unary_rpc_method_handler(reject)
 
 
 class FaultInjector:
@@ -163,7 +184,7 @@ class FaultInjector:
 
     def server_interceptors(self) -> list:
         """Pass to grpc.server(..., interceptors=fault_injector.server_interceptors())."""
-        return [_PassThroughInterceptor()]
+        return [_IncomingInterceptor(self._node_id, self.faults)]
 
     def set_fault(self, config) -> None:
         """Apply a kv FaultConfig. Called by AdminService.SetFault.

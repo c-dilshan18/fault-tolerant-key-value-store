@@ -39,15 +39,39 @@ def health():
     return RecordingHealthServicer()
 
 
+class FakeClientServicer(kv_pb2_grpc.ClientServiceServicer):
+    def Execute(self, request, context):
+        return kv_pb2.Reply(status="OK")
+
+
+class FakeAdminServicer(kv_pb2_grpc.AdminServiceServicer):
+    """Applies the config like the real one, so that tests can send "heal"."""
+
+    def __init__(self, fault_injector):
+        self._fault_injector = fault_injector
+
+    def SetFault(self, request, context):
+        self._fault_injector.set_fault(request)
+        return kv_pb2.Empty()
+
+
 @pytest.fixture
-def address(health):
+def node2_injector():
+    """The FaultInjector of the node behind address."""
+    return FaultInjector("node2", FakeClock())
+
+
+@pytest.fixture
+def address(health, node2_injector):
     """Address of a running server that plays node2, built like a real node:
     with the interceptors of its own FaultInjector."""
     server = grpc.server(
         ThreadPoolExecutor(max_workers=4),
-        interceptors=FaultInjector("node2", FakeClock()).server_interceptors(),
+        interceptors=node2_injector.server_interceptors(),
     )
     kv_pb2_grpc.add_HealthServiceServicer_to_server(health, server)
+    kv_pb2_grpc.add_ClientServiceServicer_to_server(FakeClientServicer(), server)
+    kv_pb2_grpc.add_AdminServiceServicer_to_server(FakeAdminServicer(node2_injector), server)
     port = server.add_insecure_port("127.0.0.1:0")  # 0 = any free port
     server.start()
     yield f"127.0.0.1:{port}"
@@ -366,6 +390,58 @@ def test_delay_longer_than_the_timeout_ends_at_the_deadline(injector, health, ad
     assert 0.09 <= time.perf_counter() - before < 5
     assert error.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
     assert health.metadata == []
+
+
+def test_incoming_call_from_a_blocked_peer_is_rejected(
+        injector, node2_injector, health, address):
+    """Only node2 has the fault, so node1 does send the call."""
+    channel = injector.channel("node2", address)
+    stub = kv_pb2_grpc.HealthServiceStub(channel)
+    node2_injector.set_fault(kv_pb2.FaultConfig(blocked_peers=["node1"]))
+    with pytest.raises(grpc.RpcError) as error:
+        stub.Ping(PING, timeout=5)
+    assert error.value.code() == grpc.StatusCode.UNAVAILABLE
+    assert error.value.details() == "fault injection: node2 blocks node1"
+    assert health.metadata == []  # the servicer never saw the ping
+
+    # Raft calls are rejected too, before gRPC looks for their handler.
+    with pytest.raises(grpc.RpcError) as error:
+        kv_pb2_grpc.RaftServiceStub(channel).AppendEntries(kv_pb2.AppendRequest(), timeout=5)
+    assert error.value.code() == grpc.StatusCode.UNAVAILABLE
+
+    node2_injector.set_fault(kv_pb2.FaultConfig())
+    assert stub.Ping(PING, timeout=5).node_id == "node2"
+
+
+def test_incoming_calls_from_other_peers_still_work(injector, node2_injector, address):
+    node2_injector.set_fault(kv_pb2.FaultConfig(blocked_peers=["node3"]))
+    stub = kv_pb2_grpc.HealthServiceStub(injector.channel("node2", address))
+    assert stub.Ping(PING, timeout=5).node_id == "node2"
+
+
+def test_incoming_call_without_the_header_passes(node2_injector, health, address):
+    node2_injector.set_fault(kv_pb2.FaultConfig(blocked_peers=["node1"]))
+    with grpc.insecure_channel(address) as channel:  # not made by a FaultInjector
+        kv_pb2_grpc.HealthServiceStub(channel).Ping(PING, timeout=5)
+    assert health.sender_ids() == [[]]
+
+
+def test_client_and_admin_calls_are_never_blocked(injector, node2_injector, address):
+    """Even with the header of a blocked peer. Otherwise nobody could heal it."""
+    node2_injector.set_fault(kv_pb2.FaultConfig(blocked_peers=["node1"]))
+    channel = injector.channel("node2", address)
+    reply = kv_pb2_grpc.ClientServiceStub(channel).Execute(kv_pb2.Command(), timeout=5)
+    assert reply.status == "OK"
+
+    kv_pb2_grpc.AdminServiceStub(channel).SetFault(kv_pb2.FaultConfig(), timeout=5)
+    assert node2_injector.faults() == Faults()
+    kv_pb2_grpc.HealthServiceStub(channel).Ping(PING, timeout=5)
+
+
+def test_drop_and_delay_are_not_applied_to_incoming_calls(injector, node2_injector, address):
+    node2_injector.set_fault(kv_pb2.FaultConfig(drop_rate=1, delay_ms=60_000))
+    stub = kv_pb2_grpc.HealthServiceStub(injector.channel("node2", address))
+    assert stub.Ping(PING, timeout=5).node_id == "node2"
 
 
 def test_fake_clock_moves_only_by_hand_and_counts_lamport_time(clock):

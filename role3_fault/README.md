@@ -29,8 +29,7 @@ FileStorage(data_dir: str)
   saved data can then be lost in a power cut.
 
 ### FaultInjector (fault_injection.py)
-Status: clock skew works, and blocked_peers, delay_ms and drop_rate apply to
-outgoing calls. Incoming calls from blocked peers are not rejected yet.
+Status: implemented.
 ```python
 FaultInjector(node_id: str, clock, logger=None, rng=None)
 ```
@@ -49,6 +48,8 @@ FaultInjector(node_id: str, clock, logger=None, rng=None)
   because `code()` of the future itself says INTERNAL for an injected error. A
   delay also blocks the thread that calls `.future()`, so use one thread per peer.
 - `server_interceptors() -> list`: pass to `grpc.server(..., interceptors=...)`.
+  They reject calls from blocked peers with UNAVAILABLE, so blocking a peer on one
+  node cuts both directions. ClientService and AdminService are never blocked.
 - `set_fault(config)`: apply a kv FaultConfig (called by AdminServicer). It
   replaces the previous config, so an empty one heals everything. A negative
   delay_ms or a drop_rate outside 0 to 1 raises ValueError and changes nothing.
