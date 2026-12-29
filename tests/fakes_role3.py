@@ -1,5 +1,6 @@
 """Fakes for role 3 tests, so they do not need the other roles' code."""
 import threading
+import time
 
 from common.interfaces import Clock
 
@@ -48,3 +49,11 @@ class FakeClock(Clock):
     def current(self) -> int:
         with self._lock:
             return self._lamport
+
+
+class RealtimeClock(FakeClock):
+    """A FakeClock whose monotonic time really passes, for tests with real
+    timeouts. A Clock is the one place where time.monotonic() belongs."""
+
+    def monotonic_ms(self) -> int:
+        return int(time.monotonic() * 1000)
