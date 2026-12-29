@@ -67,3 +67,11 @@ class FakeLogger:
 
     def log(self, message, term=0, role="-"):
         self.messages.append(message)
+
+
+def wait_until(condition, timeout_s=5):
+    """Wait for something another thread does. Fails if it never happens."""
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        assert time.monotonic() < deadline, "waited too long"
+        time.sleep(0.005)

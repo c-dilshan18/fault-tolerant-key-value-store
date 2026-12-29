@@ -12,7 +12,7 @@ import grpc
 import kv_pb2
 import kv_pb2_grpc
 import pytest
-from fakes_role3 import FakeClock, RealtimeClock
+from fakes_role3 import FakeClock, RealtimeClock, wait_until
 
 from role3_fault.failure_detector import HeartbeatFailureDetector
 from role3_fault.fault_injection import FaultInjector
@@ -52,14 +52,6 @@ class FakeInjector:
     def channel(self, peer_id, address):
         assert address == PEERS[peer_id]
         return self.peers[peer_id]
-
-
-def wait_until(condition, timeout_s=5):
-    """Wait for something another thread does. Fails if it never happens."""
-    deadline = time.monotonic() + timeout_s
-    while not condition():
-        assert time.monotonic() < deadline, "waited too long"
-        time.sleep(0.005)
 
 
 @pytest.fixture
