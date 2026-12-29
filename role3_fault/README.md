@@ -29,8 +29,8 @@ FileStorage(data_dir: str)
   saved data can then be lost in a power cut.
 
 ### FaultInjector (fault_injection.py)
-Status: first version implemented. The method names are final. Clock skew works;
-blocked_peers, delay_ms and drop_rate are stored but not applied yet.
+Status: clock skew works, and blocked_peers, delay_ms and drop_rate apply to
+outgoing calls. Incoming calls from blocked peers are not rejected yet.
 ```python
 FaultInjector(node_id: str, clock, logger=None, rng=None)
 ```
@@ -42,6 +42,12 @@ FaultInjector(node_id: str, clock, logger=None, rng=None)
 - `channel(peer_id, address) -> grpc.Channel`: use for EVERY node-to-node channel.
   The same peer always gets the same shared channel, so do not close it.
   A different address for a known peer raises ValueError.
+- Calls through these channels can raise `InjectedRpcError`, a `grpc.RpcError`:
+  UNAVAILABLE when blocked or dropped, DEADLINE_EXCEEDED when the delay is as long
+  as the timeout. The delay counts towards the timeout of the call.
+- With `stub.X.future(...)`: catch the error from `result()` and use its `code()`,
+  because `code()` of the future itself says INTERNAL for an injected error. A
+  delay also blocks the thread that calls `.future()`, so use one thread per peer.
 - `server_interceptors() -> list`: pass to `grpc.server(..., interceptors=...)`.
 - `set_fault(config)`: apply a kv FaultConfig (called by AdminServicer). It
   replaces the previous config, so an empty one heals everything. A negative

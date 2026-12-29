@@ -1,10 +1,11 @@
 """Fault injection for node-to-node gRPC traffic.
 
-Every outgoing call says which node sent it, and clock skew works. The other
-faults are stored, but blocking, delays and drops are not applied to calls yet.
+Every outgoing call says which node sent it, and can be blocked, dropped or
+delayed. Clock skew works too. Incoming calls are not blocked yet.
 """
 import random
 import threading
+import time
 from typing import NamedTuple, Optional
 
 import grpc
@@ -43,26 +44,72 @@ class _CallDetails(NamedTuple):
     compression: Optional[grpc.Compression]
 
 
-class _NodeIdInterceptor(grpc.UnaryUnaryClientInterceptor):
-    """Adds x-node-id to every call. All RPCs in kv.proto are unary-unary
-    (one request, one reply), so this one interceptor type covers them all."""
+class InjectedRpcError(grpc.RpcError):
+    """Raised instead of making the call. It has code() and details() like a real
+    gRPC error, so callers do not need to know about fault injection."""
 
-    def __init__(self, node_id: str):
+    def __init__(self, code: grpc.StatusCode, details: str):
+        super().__init__(f"{code.name}: {details}")
+        self._code = code
+        self._details = details
+
+    def code(self) -> grpc.StatusCode:
+        return self._code
+
+    def details(self) -> str:
+        return self._details
+
+
+class _OutgoingInterceptor(grpc.UnaryUnaryClientInterceptor):
+    """Applies the faults to every call to one peer, and adds x-node-id. All RPCs
+    in kv.proto are unary-unary (one request, one reply), so this one interceptor
+    type covers them all."""
+
+    def __init__(self, node_id: str, peer_id: str, get_faults, rng):
         self._node_id = node_id
+        self._peer_id = peer_id
+        self._get_faults = get_faults
+        self._rng = rng
 
     def intercept_unary_unary(self, continuation, client_call_details, request):
+        timeout = self._apply_faults(client_call_details.timeout)
         # The details belong to the caller, so change a copy. Metadata is None
         # when the caller passed none.
         metadata = tuple(client_call_details.metadata or ())
         details = _CallDetails(
             method=client_call_details.method,
-            timeout=client_call_details.timeout,
+            timeout=timeout,
             metadata=metadata + ((NODE_ID_HEADER, self._node_id),),
             credentials=client_call_details.credentials,
             wait_for_ready=client_call_details.wait_for_ready,
             compression=client_call_details.compression,
         )
         return continuation(details, request)
+
+    def _apply_faults(self, timeout: Optional[float]) -> Optional[float]:
+        """Raise InjectedRpcError or wait, as the faults say. Returns the time in
+        seconds that is left for the call (None = no deadline)."""
+        faults = self._get_faults()
+        if self._peer_id in faults.blocked_peers:
+            raise InjectedRpcError(grpc.StatusCode.UNAVAILABLE,
+                                   f"fault injection: {self._peer_id} is blocked")
+        # random() is at least 0 and below 1, so rate 0 never drops and 1 always.
+        if self._rng.random() < faults.drop_rate:
+            raise InjectedRpcError(grpc.StatusCode.UNAVAILABLE,
+                                   f"fault injection: call to {self._peer_id} dropped")
+        if faults.delay_ms == 0:
+            return timeout
+        # The delay plays a slow network, so it uses up the caller's deadline.
+        delay = faults.delay_ms / 1000
+        if timeout is None:
+            time.sleep(delay)
+            return None
+        if delay >= timeout:
+            time.sleep(max(0, timeout))  # the caller waits until its deadline
+            raise InjectedRpcError(grpc.StatusCode.DEADLINE_EXCEEDED,
+                                   f"fault injection: call to {self._peer_id} delayed too long")
+        time.sleep(delay)
+        return timeout - delay
 
 
 class _PassThroughInterceptor(grpc.ServerInterceptor):
@@ -81,7 +128,7 @@ class FaultInjector:
         self._node_id = node_id
         self._clock = clock
         self._logger = logger
-        # Will decide which calls to drop. Tests pass a random.Random with a
+        # Decides which calls to drop. Tests pass a random.Random with a
         # fixed seed, so that they always get the same drops.
         self._rng = rng if rng is not None else random.Random()
         self._lock = threading.Lock()
@@ -94,6 +141,10 @@ class FaultInjector:
         Calling it again for the same peer returns the same channel. Raft and
         the failure detector share it, so callers must not close it.
 
+        A blocked, dropped or too long delayed call raises InjectedRpcError. With
+        stub.X.future(), result() raises it. A delay holds up the thread that
+        makes the call, also with .future(), so call each peer from its own thread.
+
         Peer addresses are fixed (env PEERS), so a different address for a
         known peer is a mistake in the caller and raises ValueError.
         """
@@ -101,7 +152,7 @@ class FaultInjector:
             if peer_id not in self._channels:
                 channel = grpc.intercept_channel(
                     grpc.insecure_channel(address, options=RECONNECT_OPTIONS),
-                    _NodeIdInterceptor(self._node_id),
+                    _OutgoingInterceptor(self._node_id, peer_id, self.faults, self._rng),
                 )
                 self._channels[peer_id] = (address, channel)
             known_address, channel = self._channels[peer_id]

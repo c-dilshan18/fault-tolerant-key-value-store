@@ -1,6 +1,8 @@
 """Tests for FaultInjector, using real gRPC calls to a server in this process."""
+import random
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import grpc
@@ -9,7 +11,7 @@ import kv_pb2_grpc
 import pytest
 from fakes_role3 import FakeClock, FakeLogger
 
-from role3_fault.fault_injection import FaultInjector, Faults
+from role3_fault.fault_injection import FaultInjector, Faults, InjectedRpcError
 
 
 class RecordingHealthServicer(kv_pb2_grpc.HealthServiceServicer):
@@ -276,6 +278,94 @@ def test_faults_and_clock_offset_come_from_the_same_config():
         first.result()
         second.result()
     assert (injector.faults().delay_ms, clock.offset_ms()) == (2, 2)
+
+
+def test_blocked_call_fails_and_never_reaches_the_peer(injector, health, address):
+    # The channel exists before the fault, as in a running node.
+    stub = kv_pb2_grpc.HealthServiceStub(injector.channel("node2", address))
+    injector.set_fault(kv_pb2.FaultConfig(blocked_peers=["node2"]))
+    with pytest.raises(grpc.RpcError) as error:
+        stub.Ping(PING, timeout=5)
+    assert error.value.code() == grpc.StatusCode.UNAVAILABLE
+    assert error.value.details() == "fault injection: node2 is blocked"
+    assert health.metadata == []
+
+    injector.set_fault(kv_pb2.FaultConfig())
+    assert stub.Ping(PING, timeout=5).node_id == "node2"
+
+
+def test_only_the_blocked_peer_is_cut_off(injector, address):
+    # The same server plays both peers. Only the peer id counts for blocking.
+    node2 = kv_pb2_grpc.HealthServiceStub(injector.channel("node2", address))
+    node3 = kv_pb2_grpc.HealthServiceStub(injector.channel("node3", address))
+    injector.set_fault(kv_pb2.FaultConfig(blocked_peers=["node3"]))
+    node2.Ping(PING, timeout=5)
+    with pytest.raises(InjectedRpcError):
+        node3.Ping(PING, timeout=5)
+
+
+def test_blocked_future_call_raises_from_result(injector, health, address):
+    stub = kv_pb2_grpc.HealthServiceStub(injector.channel("node2", address))
+    injector.set_fault(kv_pb2.FaultConfig(blocked_peers=["node2"]))
+    call = stub.Ping.future(PING, timeout=5)  # does not raise yet
+    with pytest.raises(grpc.RpcError) as error:
+        call.result()
+    assert error.value.code() == grpc.StatusCode.UNAVAILABLE
+    assert health.metadata == []
+
+
+def count_dropped(stub, calls):
+    dropped = 0
+    for _ in range(calls):
+        try:
+            stub.Ping(PING, timeout=5)
+        except InjectedRpcError as error:
+            assert error.code() == grpc.StatusCode.UNAVAILABLE
+            dropped += 1
+    return dropped
+
+
+@pytest.mark.parametrize("drop_rate, expected", [(0, 0), (1, 20)])
+def test_drop_rate_0_drops_nothing_and_1_drops_all(injector, health, address, drop_rate, expected):
+    stub = kv_pb2_grpc.HealthServiceStub(injector.channel("node2", address))
+    injector.set_fault(kv_pb2.FaultConfig(drop_rate=drop_rate))
+    assert count_dropped(stub, 20) == expected
+    assert len(health.metadata) == 20 - expected
+
+
+def test_drop_rate_between_0_and_1_drops_some_calls(clock, health, address):
+    injector = FaultInjector("node1", clock, rng=random.Random(1))
+    stub = kv_pb2_grpc.HealthServiceStub(injector.channel("node2", address))
+    injector.set_fault(kv_pb2.FaultConfig(drop_rate=0.3))
+    same_numbers = random.Random(1)
+    expected = sum(same_numbers.random() < 0.3 for _ in range(50))
+    assert 0 < expected < 50
+    assert count_dropped(stub, 50) == expected
+    assert len(health.metadata) == 50 - expected
+
+
+@pytest.mark.parametrize("timeout", [5, None])
+def test_delay_adds_its_time_to_the_call(injector, health, address, timeout):
+    stub = kv_pb2_grpc.HealthServiceStub(injector.channel("node2", address))
+    injector.set_fault(kv_pb2.FaultConfig(delay_ms=200))
+    before = time.perf_counter()
+    assert stub.Ping(PING, timeout=timeout).node_id == "node2"
+    assert time.perf_counter() - before >= 0.19  # sleep() may be slightly early
+    if timeout is not None:
+        # The delay was taken from the caller's deadline.
+        assert health.time_remaining[0] <= 4.81
+
+
+def test_delay_longer_than_the_timeout_ends_at_the_deadline(injector, health, address):
+    """Otherwise the failure detector's pings would survive any delay."""
+    stub = kv_pb2_grpc.HealthServiceStub(injector.channel("node2", address))
+    injector.set_fault(kv_pb2.FaultConfig(delay_ms=60_000))
+    before = time.perf_counter()
+    with pytest.raises(grpc.RpcError) as error:
+        stub.Ping(PING, timeout=0.1)
+    assert 0.09 <= time.perf_counter() - before < 5
+    assert error.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+    assert health.metadata == []
 
 
 def test_fake_clock_moves_only_by_hand_and_counts_lamport_time(clock):
