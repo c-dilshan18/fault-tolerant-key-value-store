@@ -141,6 +141,36 @@ def test_peer_goes_down_and_comes_back(make_detector, injector, clock):
     wait_until(lambda: detector.is_alive("node2"))
 
 
+def test_the_loop_records_each_change_once(make_detector, injector, clock):
+    node2 = injector.peers["node2"]
+    node2.reachable = False
+    detector = make_detector()
+    detector.start()
+
+    def states():
+        return [t.state for t in detector.transitions() if t.peer == "node2"]
+
+    clock.advance(1001)
+    wait_until(lambda: states() == ["DOWN"])
+    seen = len(node2.pings)
+    wait_until(lambda: len(node2.pings) >= seen + 5)  # several more rounds
+    assert states() == ["DOWN"]
+
+    node2.reachable = True
+    wait_until(lambda: states() == ["DOWN", "UP"])
+    seen = len(node2.pings)
+    wait_until(lambda: len(node2.pings) >= seen + 5)
+    assert states() == ["DOWN", "UP"]
+
+
+def test_a_slow_start_up_is_not_recorded_as_down(make_detector, clock):
+    detector = make_detector()
+    clock.advance(1001)
+    detector.start()
+    detector.stop()
+    assert detector.transitions() == []
+
+
 def test_a_hanging_peer_gets_one_ping_and_does_not_delay_the_others(make_detector, injector):
     node2, node3 = injector.peers["node2"], injector.peers["node3"]
     node2.may_answer.clear()

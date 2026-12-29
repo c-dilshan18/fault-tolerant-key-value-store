@@ -43,17 +43,24 @@ FaultInjector(node_id: str, clock)
 - `set_fault(config)`: apply a kv FaultConfig (called by AdminServicer).
 
 ### HeartbeatFailureDetector (failure_detector.py) - implements FailureDetector
+Status: implemented.
 ```python
 HeartbeatFailureDetector(node_id: str, peers: dict, clock, fault_injector,
-                         interval_ms: int, timeout_ms: int, ping_timeout_ms: int)
+                         interval_ms: int, timeout_ms: int, ping_timeout_ms: int,
+                         logger=None)
 ```
 - `peers`: other nodes, e.g. `{"node2": "node2:50052", ...}` (from env PEERS).
 - `clock`: Role 1 Clock; timeouts use `clock.monotonic_ms()`.
 - `fault_injector`: pings use `fault_injector.channel(...)`, so partitions block them.
 - `interval_ms`, `timeout_ms`, `ping_timeout_ms`: env HEARTBEAT_INTERVAL_MS,
   FAILURE_TIMEOUT_MS, PING_TIMEOUT_MS.
+- `logger`: Role 1 NodeLogger. Each change is logged once through `logger.log(...)`:
+  `peer node3 DOWN (silent 1012 ms)` or `peer node3 UP (rejoined)`. Without a
+  logger they are printed.
 - Called by Raft and AdminServicer: `start()`, `stop()`, `is_alive(peer_id)`,
   `alive_peers()`.
+- `transitions()`: every change so far as `(peer, state, monotonic_ms, now_ms)`,
+  for measurements.
 
 ### HealthServicer (health_service.py) - HealthService
 Status: implemented.

@@ -57,3 +57,13 @@ class RealtimeClock(FakeClock):
 
     def monotonic_ms(self) -> int:
         return int(time.monotonic() * 1000)
+
+
+class FakeLogger:
+    """Remembers the messages. Same log() arguments as Role 1's NodeLogger."""
+
+    def __init__(self):
+        self.messages = []
+
+    def log(self, message, term=0, role="-"):
+        self.messages.append(message)
