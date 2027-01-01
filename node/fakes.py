@@ -6,7 +6,6 @@ same interface (see docs/CONTRACT.md, "Constructors and start-up order").
     FakeStateMachine   -> role4_replication KVStateMachine (Chathuka)
     FakeConsensus      -> role2_consensus RaftNode   (Dilshan)
     FakeHealthServicer -> role3_fault HealthServicer (Pasindu)
-    FakeAdminServicer  -> role3_fault AdminServicer  (Pasindu)
 """
 import hashlib
 import threading
@@ -143,31 +142,3 @@ class FakeHealthServicer(kv_pb2_grpc.HealthServiceServicer):
     def Ping(self, request, context):
         self._clock.update(request.lamport_ts)
         return kv_pb2.PingReply(node_id=self._node_id, lamport_ts=self._clock.tick())
-
-
-class FakeAdminServicer(kv_pb2_grpc.AdminServiceServicer):
-    """GetStatus reports the node's state; SetFault only applies the clock skew."""
-
-    def __init__(self, node_id, clock, consensus, state_machine):
-        self._node_id = node_id
-        self._clock = clock
-        self._consensus = consensus
-        self._sm = state_machine
-
-    def SetFault(self, request, context):
-        self._clock.set_offset_ms(request.clock_offset_ms)
-        return kv_pb2.Empty()
-
-    def GetStatus(self, request, context):
-        return kv_pb2.NodeStatus(
-            node_id=self._node_id,
-            role=self._consensus.role(),
-            term=self._consensus.current_term(),
-            leader_id=self._consensus.leader_id() or "",
-            commit_index=self._consensus.commit_index(),
-            last_log_index=self._consensus.last_log_index(),
-            lamport=self._clock.current(),
-            clock_offset_ms=self._clock.offset_ms(),
-            alive_peers=[],
-            digest=self._sm.digest(),
-        )
