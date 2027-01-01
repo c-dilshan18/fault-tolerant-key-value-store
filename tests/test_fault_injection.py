@@ -19,11 +19,9 @@ class RecordingHealthServicer(kv_pb2_grpc.HealthServiceServicer):
 
     def __init__(self):
         self.metadata = []  # one list of (key, value) pairs per ping
-        self.time_remaining = []  # seconds left until the caller's deadline
 
     def Ping(self, request, context):
         self.metadata.append([(key, value) for key, value in context.invocation_metadata()])
-        self.time_remaining.append(context.time_remaining())
         return kv_pb2.PingReply(node_id="node2", lamport_ts=request.lamport_ts + 1)
 
     def sender_ids(self):
@@ -88,6 +86,29 @@ def injector(clock):
     return FaultInjector("node1", clock)
 
 
+class TimeoutRecorder(grpc.UnaryUnaryClientInterceptor):
+    """Remembers the timeout of each call, then makes the call."""
+
+    def __init__(self):
+        self.timeouts = []
+
+    def intercept_unary_unary(self, continuation, client_call_details, request):
+        self.timeouts.append(client_call_details.timeout)
+        return continuation(client_call_details, request)
+
+
+@pytest.fixture
+def sent_timeouts(monkeypatch):
+    """The timeouts that FaultInjector passes on to gRPC. The server's
+    context.time_remaining() is no use for this: it can be more than the timeout
+    of the call, also on a plain gRPC channel."""
+    recorder = TimeoutRecorder()
+    plain_channel = grpc.insecure_channel
+    monkeypatch.setattr(grpc, "insecure_channel", lambda *args, **kwargs:
+                        grpc.intercept_channel(plain_channel(*args, **kwargs), recorder))
+    return recorder.timeouts
+
+
 PING = kv_pb2.PingRequest(sender_id="node1", lamport_ts=7)
 
 
@@ -106,12 +127,12 @@ def test_future_call_carries_the_node_id(injector, health, address):
     assert health.sender_ids() == [["node1"]]
 
 
-def test_callers_metadata_and_timeout_are_kept(injector, health, address):
+def test_callers_metadata_and_timeout_are_kept(injector, health, address, sent_timeouts):
     stub = kv_pb2_grpc.HealthServiceStub(injector.channel("node2", address))
     stub.Ping(PING, timeout=5, metadata=(("x-test", "kept"),))
     assert ("x-test", "kept") in health.metadata[0]
     assert health.sender_ids() == [["node1"]]
-    assert 0 < health.time_remaining[0] <= 5
+    assert sent_timeouts == [5]
 
 
 def test_node_id_is_sent_once_on_every_call(injector, health, address):
@@ -368,16 +389,15 @@ def test_drop_rate_between_0_and_1_drops_some_calls(clock, health, address):
     assert len(health.metadata) == 50 - expected
 
 
-@pytest.mark.parametrize("timeout", [5, None])
-def test_delay_adds_its_time_to_the_call(injector, health, address, timeout):
+@pytest.mark.parametrize("timeout, expected", [(5, 4.8), (None, None)])
+def test_delay_adds_its_time_to_the_call(injector, address, sent_timeouts, timeout, expected):
     stub = kv_pb2_grpc.HealthServiceStub(injector.channel("node2", address))
     injector.set_fault(kv_pb2.FaultConfig(delay_ms=200))
     before = time.perf_counter()
     assert stub.Ping(PING, timeout=timeout).node_id == "node2"
     assert time.perf_counter() - before >= 0.19  # sleep() may be slightly early
-    if timeout is not None:
-        # The delay was taken from the caller's deadline.
-        assert health.time_remaining[0] <= 4.81
+    # The delay was taken from the caller's deadline.
+    assert sent_timeouts == [pytest.approx(expected)]
 
 
 def test_delay_longer_than_the_timeout_ends_at_the_deadline(injector, health, address):
